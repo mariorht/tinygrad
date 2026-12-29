@@ -28,9 +28,33 @@ from dataclasses import dataclass
 import numpy as np
 
 from tinygrad import Tensor, dtypes
+from tinygrad.dtype import DType
 from tinygrad.helpers import fetch
-from tinygrad.nn import Conv2d, Embedding, LayerNorm, Linear
-from tinygrad.nn.state import load_state_dict, safe_load
+from tinygrad.nn import Conv2d, Embedding, LayerNorm
+from tinygrad.nn.state import get_state_dict, load_state_dict, safe_load
+
+class Linear:
+  """Inference-friendly Linear: same (out,in) parameter layout for loading, but can be
+  pre-transposed to contiguous (in,out) with optimize() which is ~1.7x faster on CUDA."""
+  def __init__(self, in_features:int, out_features:int, bias:bool=True):
+    bound = 1 / math.sqrt(in_features)
+    self.weight = Tensor.uniform(out_features, in_features, low=-bound, high=bound)
+    self.bias = Tensor.uniform(out_features, low=-bound, high=bound) if bias else None
+    self._optimized = False
+    self._half = False
+
+  def __call__(self, x:Tensor) -> Tensor:
+    if self._optimized:
+      if self._half: return x.half().dot(self.weight, dtype=dtypes.float32) + self.bias if self.bias is not None else x.half().dot(self.weight, dtype=dtypes.float32)
+      return x.linear(self.weight, self.bias)
+    return x.linear(self.weight.transpose(), self.bias)
+
+  def optimize(self, half:bool=False) -> None:
+    if self._optimized: return
+    w = self.weight.transpose().contiguous()
+    self.weight = (w.half() if half else w).contiguous().realize()
+    if self.bias is not None: self.bias = self.bias.contiguous().realize()
+    self._half, self._optimized = half, True
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -98,11 +122,14 @@ MODEL_URLS = {
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+_FREQ_CACHE: dict[tuple[int, float], Tensor] = {}
 def _sine_frequencies(dim:int, temperature:float=10000.0) -> Tensor:
   # matches torch: (10000 ** (2 * (arange(dim) // 2) / dim))
-  d = np.arange(dim, dtype=np.float32) // 2
-  freqs = np.power(np.float32(temperature), (2.0 * d / np.float32(dim)).astype(np.float32)).astype(np.float32)
-  return Tensor(freqs)
+  if (key := (dim, temperature)) not in _FREQ_CACHE:
+    d = np.arange(dim, dtype=np.float32) // 2
+    freqs = np.power(np.float32(temperature), (2.0 * d / np.float32(dim)).astype(np.float32)).astype(np.float32)
+    _FREQ_CACHE[key] = Tensor(freqs)
+  return _FREQ_CACHE[key]
 
 class MLP:
   """Linear stack with ReLU between layers (RF-DETR `models.math.MLP`)."""
@@ -176,10 +203,26 @@ def bilinear_grid_sample(x:Tensor, grid:Tensor, align_corners:bool=False) -> Ten
 class PatchEmbeddings:
   def __init__(self, num_channels:int, hidden_size:int, patch_size:int):
     self.projection = Conv2d(num_channels, hidden_size, kernel_size=patch_size, stride=patch_size)
+    self._optimized, self._half = False, False
+
+  def optimize(self, half:bool=False) -> None:
+    if self._optimized: return
+    # patch conv (kernel=stride=patch) is exactly a patchify + GEMM: (B, N, C*ps*ps) @ (C*ps*ps, hidden)
+    w = self.projection.weight.reshape(self.projection.weight.shape[0], -1).transpose().contiguous()
+    self._w = (w.half() if half else w).contiguous().realize()
+    self._b = self.projection.bias.contiguous().realize() if self.projection.bias is not None else None
+    self._half, self._optimized = half, True
 
   def __call__(self, pixel_values:Tensor) -> Tensor:
-    # B,C,H,W -> B,num_patches,hidden
-    return self.projection(pixel_values).flatten(2).transpose(1, 2)
+    if not self._optimized: return self.projection(pixel_values).flatten(2).transpose(1, 2)
+    B, C, H, W = pixel_values.shape
+    ps = self.projection.kernel_size[0]
+    nh, nw = H // ps, W // ps
+    x = pixel_values.reshape(B, C, nh, ps, nw, ps).permute(0, 2, 4, 1, 3, 5).reshape(B, nh * nw, C * ps * ps)
+    if self._half:
+      y = x.half().dot(self._w, dtype=dtypes.float32)
+      return y + self._b if self._b is not None else y
+    return x.linear(self._w, self._b)
 
 class WindowedDinov2Embeddings:
   def __init__(self, cfg:RFDETRConfig):
@@ -223,14 +266,32 @@ class Dinov2SelfAttention:
     self.query = Linear(hidden_size, hidden_size, bias=True)
     self.key = Linear(hidden_size, hidden_size, bias=True)
     self.value = Linear(hidden_size, hidden_size, bias=True)
+    self._optimized, self._half = False, False
+
+  def optimize(self, half:bool=False) -> None:
+    if self._optimized: return
+    # fuse Q/K/V into one (in, 3*out) matrix: one bigger GEMM + one input cast instead of three
+    w = Tensor.cat(self.query.weight, self.key.weight, self.value.weight, dim=0).transpose().contiguous()
+    self._w = (w.half() if half else w).contiguous().realize()
+    self._b = Tensor.cat(self.query.bias, self.key.bias, self.value.bias, dim=0).contiguous().realize()
+    self._half, self._optimized = half, True
 
   def __call__(self, x:Tensor) -> Tensor:
     B, N, C = x.shape
-    q = self.query(x).reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
-    k = self.key(x).reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
-    v = self.value(x).reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
-    attn = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-    out = attn.softmax(axis=-1) @ v
+    if self._optimized:
+      y = x.half().dot(self._w, dtype=dtypes.float32) + self._b if self._half else x.linear(self._w, self._b)
+      q, k, v = y[:, :, :C], y[:, :, C:2 * C], y[:, :, 2 * C:]
+    else:
+      q, k, v = self.query(x), self.key(x), self.value(x)
+    q = q.reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+    k = k.reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+    v = v.reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+    if self._half:
+      attn = q.half().dot(k.half().transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(self.head_dim)
+      out = attn.softmax(axis=-1).half().dot(v.half(), dtype=dtypes.float32)
+    else:
+      attn = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+      out = attn.softmax(axis=-1) @ v
     return out.permute(0, 2, 1, 3).reshape(B, N, C)
 
 class Dinov2SelfOutput:
@@ -262,6 +323,7 @@ class WindowedDinov2Layer:
     self.norm2 = LayerNorm(cfg.hidden_size, eps=cfg.layer_eps)
     self.mlp = Dinov2MLP(cfg.hidden_size)
     self.layer_scale2 = LayerScale(cfg.hidden_size)
+    self._scales_folded = False
 
   def __call__(self, hidden_states:Tensor, run_full_attention:bool) -> Tensor:
     shortcut = hidden_states
@@ -273,8 +335,10 @@ class WindowedDinov2Layer:
     if run_full_attention:
       bw, t, c = hidden_states.shape
       attn = attn.reshape(bw * nw2, t // nw2, c)
-    hidden_states = self.layer_scale1(attn) + shortcut
-    out = self.layer_scale2(self.mlp(self.norm2(hidden_states)))
+    if not self._scales_folded: attn = self.layer_scale1(attn)
+    hidden_states = attn + shortcut
+    out = self.mlp(self.norm2(hidden_states))
+    if not self._scales_folded: out = self.layer_scale2(out)
     return out + hidden_states
 
 class WindowedDinov2Encoder:
@@ -334,9 +398,38 @@ class ConvX:
     self.conv = Conv2d(c1, c2, kernel_size, stride=stride, padding=pad, bias=False)
     self.bn = ChannelLayerNorm(c2, eps=1e-6) if layer_norm else None
     self.act = act
+    self._optimized, self._half = False, False
+
+  def optimize(self, half:bool=False) -> None:
+    if self._optimized: return
+    w = self.conv.weight  # (out, in, k, k)
+    out_c, in_c, k, _ = w.shape
+    assert self.conv.stride == (1, 1) or self.conv.stride == 1, "optimized ConvX only supports stride 1"
+    if k == 1:
+      wm = w.reshape(out_c, in_c).transpose().contiguous()                 # (in, out)
+    elif k == 3:
+      # patches are laid out as (kh, kw, in) -> weight (kh, kw, in, out)
+      wm = w.permute(2, 3, 1, 0).reshape(k * k * in_c, out_c).contiguous()
+    else:
+      return
+    self._w = (wm.half() if half else wm).contiguous().realize()
+    self._half, self._optimized = half, True
 
   def __call__(self, x:Tensor) -> Tensor:
-    out = self.bn(self.conv(x))
+    if not self._optimized: out = self.bn(self.conv(x))
+    else:
+      B, C, H, W = x.shape
+      out_c = self._w.shape[1]
+      if self._w.shape[0] == C:
+        xm = x.permute(0, 2, 3, 1).reshape(B * H * W, C)
+      else:
+        # 3x3 conv stride 1 pad 1 via im2col + GEMM (Tensor Cores in fp16)
+        xp = x.pad(((0, 0), (0, 0), (1, 1), (1, 1))).permute(0, 2, 3, 1)   # B, H+2, W+2, C
+        patches = Tensor.cat(*[xp[:, i:i + H, j:j + W, :] for i in range(3) for j in range(3)], dim=-1)
+        xm = patches.reshape(B * H * W, 9 * C)
+      y = xm.half().dot(self._w, dtype=dtypes.float32) if self._half else xm.linear(self._w, None)
+      out = y.reshape(B, H, W, out_c).permute(0, 3, 1, 2)
+      if self.bn is not None: out = self.bn(out)
     if self.act == "silu": return out.silu()
     if self.act == "relu": return out.relu()
     raise ValueError(f"unsupported activation {self.act}")
@@ -396,6 +489,31 @@ class Backbone:
 # ---------------------------------------------------------------------------
 # Positional encodings
 # ---------------------------------------------------------------------------
+_POS_CACHE: dict[tuple[int, int, int], Tensor] = {}
+_MAX_POS_CACHE = 16
+def _cached_position_embedding(height:int, width:int, num_pos_feats:int) -> Tensor:
+  if (key := (height, width, num_pos_feats)) not in _POS_CACHE:
+    if len(_POS_CACHE) >= _MAX_POS_CACHE: del _POS_CACHE[next(iter(_POS_CACHE))]
+    _POS_CACHE[key] = position_embedding_sine(height, width, num_pos_feats, normalize=True).contiguous().realize()
+  return _POS_CACHE[key]
+
+def _cached_proposals(h:int, w:int) -> tuple[Tensor, bool, Tensor|None]:
+  """Numpy-computed encoder proposals grid (level 0, wh=0.05) and validity mask, cached per shape."""
+  key = ("proposals", h, w)
+  if key not in _PROPOSAL_CACHE:
+    if len(_PROPOSAL_CACHE) >= _MAX_POS_CACHE: del _PROPOSAL_CACHE[next(iter(_PROPOSAL_CACHE))]
+    gy, gx = np.meshgrid(np.arange(h, dtype=np.float32), np.arange(w, dtype=np.float32), indexing="ij")
+    grid = np.stack([gx, gy], axis=-1)                                         # h,w,2
+    scale = np.array([w, h], dtype=np.float32).reshape(1, 1, 2)
+    prop_grid = (grid + np.float32(0.5)) / scale
+    wh = np.full((h, w, 2), np.float32(0.05), dtype=np.float32)
+    proposals = np.concatenate([prop_grid, wh], axis=-1).astype(np.float32).reshape(1, h * w, 4)
+    valid = ((proposals > 0.01) & (proposals < 0.99)).all(axis=-1, keepdims=True)
+    all_valid = bool(valid.all())
+    _PROPOSAL_CACHE[key] = (Tensor(proposals), all_valid, None if all_valid else Tensor(valid))
+  return _PROPOSAL_CACHE[key]
+_PROPOSAL_CACHE: dict[tuple[str, int, int], tuple[Tensor, bool, Tensor|None]] = {}
+
 def position_embedding_sine(height:int, width:int, num_pos_feats:int=128, temperature:float=10000.0,
                             normalize:bool=True, scale:float=2 * math.pi) -> Tensor:
   """Sinusoidal 2D pos embedding for an unpadded batch (adds a batch dim of 1)."""
@@ -433,17 +551,46 @@ class MultiheadAttention:
     self.in_proj_weight = Tensor.zeros(3 * embed_dim, embed_dim)
     self.in_proj_bias = Tensor.zeros(3 * embed_dim)
     self.out_proj = Linear(embed_dim, embed_dim, bias=True)
+    self._optimized = False
+    self._half = False
+
+  def optimize(self, half:bool=False) -> None:
+    if self._optimized: return
+    C = self.embed_dim
+    # fuse Q and K projection (same input in this decoder), keep V separate (its input is tgt without query_pos)
+    wqk = Tensor.cat(self.in_proj_weight[:C], self.in_proj_weight[C:2 * C], dim=0).transpose().contiguous()
+    wv = self.in_proj_weight[2 * C:].transpose().contiguous()
+    self._wqk = (wqk.half() if half else wqk).contiguous().realize()
+    self._wv = (wv.half() if half else wv).contiguous().realize()
+    self._bqk = self.in_proj_bias[:2 * C].contiguous().realize()
+    self._bv = self.in_proj_bias[2 * C:].contiguous().realize()
+    self.out_proj.optimize(half)
+    self._half, self._optimized = half, True
 
   def __call__(self, q:Tensor, k:Tensor, v:Tensor) -> Tensor:
     B, N, C = q.shape
-    wq, wk, wv = self.in_proj_weight[:C], self.in_proj_weight[C:2 * C], self.in_proj_weight[2 * C:]
-    bq, bk, bv = self.in_proj_bias[:C], self.in_proj_bias[C:2 * C], self.in_proj_bias[2 * C:]
     hd = C // self.num_heads
     def project(t:Tensor, w:Tensor, b:Tensor) -> Tensor:
-      return t.linear(w.transpose(), b).reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
-    qp, kp, vp = project(q, wq, bq), project(k, wk, bk), project(v, wv, bv)
-    attn = (qp @ kp.transpose(-2, -1)) / math.sqrt(hd)
-    out = attn.softmax(axis=-1) @ vp
+      return t.linear(w, b).reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
+    if self._optimized:
+      if self._half:
+        yqk = q.half().dot(self._wqk, dtype=dtypes.float32) + self._bqk
+        yv = v.half().dot(self._wv, dtype=dtypes.float32) + self._bv
+      else:
+        yqk, yv = q.linear(self._wqk, self._bqk), v.linear(self._wv, self._bv)
+      qp = yqk[:, :, :C].reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
+      kp = yqk[:, :, C:].reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
+      vp = yv.reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
+    else:
+      wq, wk, wv = self.in_proj_weight[:C].transpose(), self.in_proj_weight[C:2 * C].transpose(), self.in_proj_weight[2 * C:].transpose()
+      bq, bk, bv = self.in_proj_bias[:C], self.in_proj_bias[C:2 * C], self.in_proj_bias[2 * C:]
+      qp, kp, vp = project(q, wq, bq), project(k, wk, bk), project(v, wv, bv)
+    if self._half:
+      attn = qp.half().dot(kp.half().transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(hd)
+      out = attn.softmax(axis=-1).half().dot(vp.half(), dtype=dtypes.float32)
+    else:
+      attn = (qp @ kp.transpose(-2, -1)) / math.sqrt(hd)
+      out = attn.softmax(axis=-1) @ vp
     return self.out_proj(out.permute(0, 2, 1, 3).reshape(B, N, C))
 
 class MSDeformAttn:
@@ -552,16 +699,14 @@ class Transformer:
     memory = src.flatten(2).transpose(1, 2)                            # B, h*w, C
     lvl_pos_embed = pos_embeds[0].flatten(2).transpose(1, 2)
 
-    # gen_encoder_output_proposals (unpadded, unsigmoid=False)
-    grid_y, grid_x = _meshgrid_ij(w, h)
-    grid = grid_x.unsqueeze(-1).cat(grid_y.unsqueeze(-1), dim=-1)      # h, w, 2
-    scale = Tensor([[w, h]], dtype=dtypes.float32).reshape(1, 1, 1, 2)
-    proposal_grid = (grid.unsqueeze(0) + 0.5) / scale
-    wh = Tensor.full((1, h, w, 2), 0.05)                               # level 0: 0.05 * 2**0
-    proposals = proposal_grid.cat(wh, dim=-1).reshape(B, h * w, 4)
-    valid = ((proposals > 0.01) & (proposals < 0.99)).all(axis=-1, keepdim=True)
-    proposals = valid.where(proposals, 0.0)
-    output_memory = valid.where(memory, 0.0)
+    # gen_encoder_output_proposals (unpadded, unsigmoid=False), cached per shape
+    proposals_c, all_valid, valid_mask = _cached_proposals(h, w)
+    proposals = proposals_c.expand(B, h * w, 4)
+    if all_valid:
+      output_memory = memory
+    else:
+      proposals = valid_mask.where(proposals, 0.0)
+      output_memory = valid_mask.where(memory, 0.0)
 
     # two-stage query selection (group 0 only at inference)
     prenorm = self.enc_output[0](output_memory)
@@ -620,15 +765,50 @@ class RFDETR:
   def __call__(self, pixel_values:Tensor, return_intermediates:bool=False):
     cfg = self.cfg
     raw_feats = self.backbone[0](pixel_values)
-    _, _, h, w = raw_feats[0].shape
-    pos = [position_embedding_sine(h, w, cfg.hidden_dim // 2, normalize=True).expand(pixel_values.shape[0], -1, -1, -1)]
+    B, _, h, w = raw_feats[0].shape
+    pos = [_cached_position_embedding(h, w, cfg.hidden_dim // 2).expand(B, -1, -1, -1)]
     return self.transformer(raw_feats, pos, self.refpoint_embed.weight, self.query_feat.weight,
                             self.class_embed, self.bbox_embed, return_intermediates=return_intermediates)
 
+  def optimize(self, half:bool=False) -> None:
+    """Inference optimization: fold DINOv2 LayerScales into the adjacent projections,
+    fuse QKV projections and store linear weights pre-transposed contiguous (in,out).
+    With half=True weights are stored fp16 and matmuls run on Tensor Cores with fp32
+    accumulation; ~1.7x faster GEMMs (fp32 layout) and much more with fp16 Tensor Cores."""
+    if half:
+      from tinygrad.helpers import TC_OPT
+      TC_OPT.value = 2  # allow padded swizzles for Tensor Cores (WMMA m16n8k8 on sm_75)
+    def visit(obj, seen:set[int]):
+      if id(obj) in seen or isinstance(obj, (Tensor, int, float, str, bool, type(None), DType)): return []
+      seen.add(id(obj))
+      found = [obj]
+      if isinstance(obj, (list, tuple)):
+        for v in obj: found += visit(v, seen)
+      elif isinstance(obj, dict):
+        for v in obj.values(): found += visit(v, seen)
+      elif hasattr(obj, "__dict__"):
+        for v in obj.__dict__.values(): found += visit(v, seen)
+      return found
+    objects = visit(self, set())
+    # fold layer scales first (while linear weights still have (out,in) layout)
+    for obj in objects:
+      if isinstance(obj, WindowedDinov2Layer) and not obj._scales_folded:
+        for linear, scale in ((obj.attention.output.dense, obj.layer_scale1.lambda1), (obj.mlp.fc2, obj.layer_scale2.lambda1)):
+          linear.weight = (linear.weight * scale[:, None]).contiguous().realize()
+          if linear.bias is not None: linear.bias = (linear.bias * scale).contiguous().realize()
+        obj._scales_folded = True
+    for obj in objects:
+      if isinstance(obj, (Dinov2SelfAttention, MultiheadAttention)): obj.optimize(half)
+      elif isinstance(obj, (PatchEmbeddings, ConvX)): obj.optimize(half)
+    for obj in objects:
+      if isinstance(obj, Linear): obj.optimize(half)
+
   @staticmethod
-  def load_weights(model:"RFDETR", weights_path:str|None=None) -> list[Tensor]:
+  def load_weights(model:"RFDETR", weights_path:str|None=None, fp16:bool=False) -> list[Tensor]:
     if weights_path is None: weights_path = fetch(model.cfg.weight_url)
-    return load_state_dict(model, safe_load(weights_path), strict=True, verbose=False)
+    ret = load_state_dict(model, safe_load(weights_path), strict=True, verbose=False)
+    model.optimize(half=fp16)
+    return ret
 
 def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 384), num_select:int = 300,
                 threshold:float|None = None) -> dict[str, np.ndarray]:
