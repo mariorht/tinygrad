@@ -788,6 +788,64 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
     return X.permute(*argsort(perm)) if perm else X
   def Upsample(X:Tensor, scales:Sequence[float], mode:str): return Resize(X=X, scales=scales, mode=mode)  # deprecated
 
+  def GridSample(X:Tensor, grid:Tensor, mode:str="bilinear", padding_mode:str="zeros", align_corners:int=0):
+    # 4D (N,C,H,W) / grid (N,Hg,Wg,2) implementation of ONNX GridSample opset 16/17
+    if isinstance(mode, bytes): mode = mode.decode()
+    if isinstance(padding_mode, bytes): padding_mode = padding_mode.decode()
+    if X.ndim != 4 or grid.ndim != 4 or grid.shape[-1] != 2:
+      raise NotImplementedError("GridSample only supports 4D X and 4D grid with last dim 2")
+    if mode not in ("bilinear", "linear", "nearest"):
+      raise NotImplementedError(f"GridSample mode={mode!r} is not supported")
+    if padding_mode not in ("zeros", "border", "reflection"):
+      raise ValueError(f"invalid GridSample padding_mode={padding_mode!r}")
+    N, C, H, W = X.shape
+    Hg, Wg = grid.shape[1], grid.shape[2]
+    gx, gy = grid[..., 0], grid[..., 1]
+    if align_corners:
+      ix, iy = (gx + 1) * (W - 1) / 2, (gy + 1) * (H - 1) / 2
+      wx_min, wx_max, wy_min, wy_max = 0.0, W - 1.0, 0.0, H - 1.0
+    else:
+      ix, iy = ((gx + 1) * W - 1) / 2, ((gy + 1) * H - 1) / 2
+      wx_min, wx_max, wy_min, wy_max = -0.5, W - 0.5, -0.5, H - 0.5
+
+    def _reflect(v:Tensor, lo:float, hi:float) -> Tensor:
+      rng = hi - lo
+      t = (v - lo) % (2 * rng)
+      return lo + (t > rng).where(2 * rng - t, t)
+
+    if padding_mode == "reflection":
+      ix, iy = _reflect(ix, wx_min, wx_max), _reflect(iy, wy_min, wy_max)
+
+    flat = X.reshape(N, C, H * W)
+    def _gather(ixi:Tensor, iyi:Tensor, check_bounds:bool) -> Tensor:
+      valid = (ixi >= 0) & (ixi < W) & (iyi >= 0) & (iyi < H)
+      idx = (iyi.clamp(0, H - 1) * W + ixi.clamp(0, W - 1)).reshape(N, 1, Hg * Wg).expand(N, C, Hg * Wg)
+      vals = flat.gather(2, idx)
+      if check_bounds: vals = vals * valid.cast(vals.dtype).reshape(N, 1, Hg * Wg)
+      return vals.reshape(N, C, Hg, Wg)
+
+    if mode == "nearest":
+      ixi, iyi = ix.round().cast(dtypes.int32), iy.round().cast(dtypes.int32)
+      if padding_mode == "border": return _gather(ixi.clamp(0, W - 1), iyi.clamp(0, H - 1), False)
+      return _gather(ixi, iyi, padding_mode == "zeros")
+
+    ix0f, iy0f = ix.floor(), iy.floor()
+    wx1, wy1 = ix - ix0f, iy - iy0f
+    wx0, wy0 = 1 - wx1, 1 - wy1
+    def _idx(xf:Tensor, yf:Tensor) -> tuple[Tensor, Tensor]:
+      if padding_mode == "reflection": return _reflect(xf, wx_min, wx_max).floor().cast(dtypes.int32), _reflect(yf, wy_min, wy_max).floor().cast(dtypes.int32)
+      return xf.cast(dtypes.int32), yf.cast(dtypes.int32)
+    ix0, iy0 = _idx(ix0f, iy0f)
+    ix1, iy1 = _idx(ix0f + 1, iy0f + 1)
+    if padding_mode == "border":
+      ix0, ix1 = ix0.clamp(0, W - 1), ix1.clamp(0, W - 1)
+      iy0, iy1 = iy0.clamp(0, H - 1), iy1.clamp(0, H - 1)
+    check = padding_mode == "zeros"
+    v00, v10 = _gather(ix0, iy0, check), _gather(ix1, iy0, check)
+    v01, v11 = _gather(ix0, iy1, check), _gather(ix1, iy1, check)
+    return wy0.unsqueeze(1) * (wx0.unsqueeze(1) * v00 + wx1.unsqueeze(1) * v10) + \
+           wy1.unsqueeze(1) * (wx0.unsqueeze(1) * v01 + wx1.unsqueeze(1) * v11)
+
   def TopK(X:Tensor, K:int|list[int], axis:int=-1, largest:int=1, sorted:int=1):  # noqa: A002 # pylint: disable=redefined-builtin
     val, idx = X.topk(_resolve_const(K), axis, bool(largest), bool(sorted))
     return val, idx.cast(dtypes.int64)
@@ -1065,6 +1123,8 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
     ret = x[(b_idx,) + tuple(i.squeeze(-1) for i in indices.split(1, -1))]
     return ret.reshape(*x_shape[:batch_dims], *i_shape[batch_dims:-1], *ret.shape[indices.ndim-1:])
   def ScatterND(x:Tensor, indices:Tensor, updates:Tensor, reduction:Literal["none", "add", "mul", "max", "min"]='none'):
+    # ONNX ScatterND is out-of-place: clone so the caller's tensor (which may be a reused constant/initializer) isn't mutated
+    x = x.clone()
     assert updates.shape == indices.shape[:-1] + x.shape[indices.shape[-1]:]
     for index, u in zip(indices.split(1, 0), updates.split(1, 0)):
       i = tuple(idx.squeeze(-1) for idx in index.squeeze(0).split(1, -1))

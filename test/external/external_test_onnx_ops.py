@@ -77,6 +77,17 @@ class TestMainOnnxOps(TestOnnxOps):
     outputs = ["y"]
     self.helper_test_single_op("Conv", inputs, attributes, outputs, atol=1e-4)
 
+  def test_grid_sample(self):
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((2, 3, 5, 7)).astype(np.float32)
+    grid = rng.uniform(-1.5, 1.5, size=(2, 4, 6, 2)).astype(np.float32)
+    for mode in ["linear", "nearest"]:
+      for padding_mode in ["zeros", "border", "reflection"]:
+        for align_corners in [0, 1]:
+          with self.subTest(mode=mode, padding_mode=padding_mode, align_corners=align_corners):
+            self.helper_test_single_op("GridSample", {"X": X, "grid": grid},
+                                       {"mode": mode, "padding_mode": padding_mode, "align_corners": align_corners}, ["Y"], atol=1e-5, rtol=1e-5)
+
   def test_pad_constant_value_zero(self):
     from tinygrad.nn.onnx import onnx_ops
     Pad = onnx_ops["Pad"]
