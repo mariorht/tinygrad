@@ -163,8 +163,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # (for inference TC_OPT>=2, keep reduction parallelism on CUDA instead of serializing rows)
   is_dsp = k.ren.target.device == "DSP"
   upcasted_axis: set[int] = set()
-  while k.reduceop is None or TC_OPT.value < 2:
-    if not (resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) >= 1024) and (k.upcast_size() < 32)): break
+  while (k.reduceop is None or TC_OPT.value < 2) and resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) >= 1024) and (k.upcast_size() < 32):
     xb_choices = []
     # consider all upcastable axes with 3 or 4 upcast (128 on the DSP)
     for axis, upcast_amount in itertools.product(k.upcastable_dims(), ([128] if not len(upcasted_axis) else []) if is_dsp else [3,4]):

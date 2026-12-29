@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw
 
 from tinygrad import Tensor, TinyJit
 from tinygrad.helpers import fetch
-from extra.models.rfdetr import CONFIGS, MODEL_URLS, RFDETR, postprocess
+from extra.models.rfdetr import CONFIGS, MODEL_URLS, RFDETR, RFDETRGraph, postprocess
 
 # COCO category id -> name (ids 0..90 have gaps; predictions are indexed by COCO category id).
 # From RF-DETR (Apache-2.0): rfdetr/assets/coco_classes.py
@@ -52,6 +52,7 @@ def main():
   parser.add_argument("--output", type=str, default=None, help="optional path to save an annotated image")
   parser.add_argument("--fp32", action="store_true", help="disable fp16 Tensor Core weights/matmuls")
   parser.add_argument("--eager", action="store_true", help="disable TinyJit (slower per image, lower first-call latency)")
+  parser.add_argument("--cuda-graph", action="store_true", help="replay via a captured CUDA graph (lower per-image latency, CUDA only)")
   args = parser.parse_args()
 
   image_path = args.image or fetch(SAMPLE_URL)
@@ -67,7 +68,11 @@ def main():
 
   x = preprocess_image(image, cfg.resolution)
   t0 = time.perf_counter()
-  if args.eager:
+  if args.cuda_graph:
+    x_np = x.numpy()
+    runner = RFDETRGraph(model)
+    logits, boxes_t = runner(x_np)
+  elif args.eager:
     outputs = model(x)
     Tensor.realize(outputs["pred_logits"], outputs["pred_boxes"])
     logits, boxes_t = outputs["pred_logits"], outputs["pred_boxes"]

@@ -22,7 +22,7 @@ Reference: https://github.com/roboflow/rf-detr (Apache-2.0)
 """
 from __future__ import annotations
 
-import functools, math
+import ctypes, functools, math
 from dataclasses import dataclass
 
 import numpy as np
@@ -693,7 +693,7 @@ class TransformerDecoder:
     self.cfg = cfg
 
   def __call__(self, tgt:Tensor, memory:Tensor, pos:Tensor, refpoints_unsigmoid:Tensor,
-               spatial_shapes:list[tuple[int, int]]) -> tuple[Tensor, Tensor]:
+               spatial_shapes:list[tuple[int, int]], return_intermediates:bool=False) -> tuple[Tensor, Tensor]:
     cfg = self.cfg
     # lite_refpoint_refine: references computed once from the initial boxes
     obj_center = refpoints_unsigmoid
@@ -701,6 +701,11 @@ class TransformerDecoder:
     query_sine_embed = gen_sineembed_for_position(obj_center, cfg.hidden_dim // 2)
     query_pos = self.ref_point_head(query_sine_embed)
     output = tgt
+    if not return_intermediates:
+      for layer in self.layers:
+        output = layer(output, memory, query_pos, refpoints_input, spatial_shapes)
+      if self.norm is not None: output = self.norm(output)
+      return output, refpoints_unsigmoid.unsqueeze(0)
     intermediates = []
     for layer in self.layers:
       output = layer(output, memory, query_pos, refpoints_input, spatial_shapes)
@@ -765,18 +770,21 @@ class Transformer:
     else:
       refpoints_unsigmoid = ref_l + refpoint_embed_ts
 
-    hs, references = self.decoder(tgt, memory, lvl_pos_embed, refpoints_unsigmoid, [(h, w)])
+    hs, references = self.decoder(tgt, memory, lvl_pos_embed, refpoints_unsigmoid, [(h, w)], return_intermediates=return_intermediates)
     # heads
     outputs_class = class_embed(hs)
     coord_delta = bbox_embed(hs)
+    refs = references if return_intermediates else references[-1]
     if cfg.bbox_reparam:
-      out_cxcy = coord_delta[..., :2] * references[..., 2:] + references[..., :2]
-      out_wh = coord_delta[..., 2:].exp() * references[..., 2:]
+      out_cxcy = coord_delta[..., :2] * refs[..., 2:] + refs[..., :2]
+      out_wh = coord_delta[..., 2:].exp() * refs[..., 2:]
       outputs_coord = out_cxcy.cat(out_wh, dim=-1)
     else:
-      outputs_coord = (coord_delta + references).sigmoid()
-    out = {"pred_logits": outputs_class[-1], "pred_boxes": outputs_coord[-1]}
-    if return_intermediates:
+      outputs_coord = (coord_delta + refs).sigmoid()
+    if not return_intermediates:
+      out = {"pred_logits": outputs_class, "pred_boxes": outputs_coord}
+    else:
+      out = {"pred_logits": outputs_class[-1], "pred_boxes": outputs_coord[-1]}
       out["aux_outputs"] = [{"pred_logits": outputs_class[i], "pred_boxes": outputs_coord[i]} for i in range(cfg.dec_layers - 1)]
       enc_cls = self.enc_out_class_embed[0](memory_ts)
       out["enc_outputs"] = {"pred_logits": enc_cls, "pred_boxes": refpoint_embed_ts}
@@ -875,12 +883,24 @@ def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 38
     n_select = flat.size if num_select is None else min(num_select, flat.size)
     Q = logit_b.shape[1]
     if n_select < flat.size:
-      # exact top-n_select with stable descending order (ties keep lower flat index):
-      # O(N) partition + sort only the selected entries instead of sorting all Q*C scores
-      thr = np.partition(flat, flat.size - n_select)[flat.size - n_select]
-      above = np.flatnonzero(flat > thr)
-      eq = np.flatnonzero(flat == thr)[:n_select - above.size]
-      part = np.concatenate((above, eq)) if eq.size else above
+      # exact top-n_select with stable descending order (ties keep lower flat index): bucket on the
+      # high bits of the non-negative IEEE754 probabilities to find the cutoff, then select/sort only
+      # the boundary bucket instead of sorting all Q*C scores
+      buckets = (flat.view(np.uint32) >> 20).astype(np.int32)
+      counts = np.bincount(buckets, minlength=4096)
+      cum = np.cumsum(counts[::-1])
+      thr_bucket = 4095 - int(np.searchsorted(cum, n_select, side="left"))
+      above = np.flatnonzero(buckets > thr_bucket)
+      eq = np.flatnonzero(buckets == thr_bucket)
+      need = n_select - above.size
+      if eq.size > need:
+        vals = flat[eq]
+        thr = np.partition(vals, vals.size - need)[vals.size - need]
+        a2 = np.flatnonzero(vals > thr)
+        e2 = np.flatnonzero(vals == thr)[:need - a2.size]
+        sel = np.concatenate((a2, e2)) if e2.size else a2
+        eq = eq[sel]
+      part = np.concatenate((above, eq)) if above.size else eq
       order = part[np.lexsort((part, -flat[part]))]
     else:
       order = np.argsort(-flat, kind="stable")
@@ -898,5 +918,73 @@ def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 38
     res.append({"scores": s, "labels": l, "boxes": xyxy, "query_indices": qi})
   return res[0] if len(res) == 1 else res
 
+class RFDETRGraph:
+  """CUDA-graph captured RF-DETR inference helper (CUDA + fp16 Tensor Core path).
+
+  Captures a full forward pass once and replays it as a single CUDA graph launch, removing per-kernel
+  host launch gaps. The input buffer is fixed; pass a numpy float32 array to upload new input data.
+  Returns numpy logits/boxes (reusing internal buffers unless copy=True); postprocess() accepts them.
+  """
+  def __init__(self, model:RFDETR, input_shape:tuple[int, ...]|None = None, warmup:int = 20):
+    from tinygrad import Device, TinyJit
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+    if Device.DEFAULT.split(":")[0] != "CUDA": raise RuntimeError("RFDETRGraph requires the CUDA device")
+    self._cuda, self._check = cuda, check
+    self._model = model
+    cfg = model.cfg
+    if input_shape is None: input_shape = (1, 3, cfg.resolution, cfg.resolution)
+    self._input_shape = tuple(input_shape)
+    self._input = Tensor.zeros(*self._input_shape, dtype=dtypes.float32, device="CUDA").realize()
+
+    @TinyJit
+    def run(inp:Tensor):
+      out = model(inp)
+      logits = out["pred_logits"].contiguous()
+      boxes = out["pred_boxes"].contiguous()
+      Tensor.realize(logits, boxes)
+      return logits, boxes
+    self._jit = run
+    for _ in range(warmup):
+      l, b = run(self._input)
+      l.numpy()
+
+    dev = Device["CUDA"]
+    self._stream = dev.streams[0]
+    check(cuda.cuCtxSetCurrent(dev.context))
+    check(cuda.cuStreamSynchronize(self._stream))
+    graph, graph_exec = cuda.CUgraph(), cuda.CUgraphExec()
+    check(cuda.cuStreamBeginCapture(self._stream))
+    logits_t, boxes_t = run(self._input)
+    check(cuda.cuStreamEndCapture(self._stream, ctypes.byref(graph)))
+    check(cuda.cuGraphInstantiateWithFlags(ctypes.byref(graph_exec), graph, 0))
+    self._graph, self._graph_exec = graph, graph_exec
+    # keep the output tensors/models alive: the captured graph writes into their fixed buffers
+    self._logits_t, self._boxes_t = logits_t, boxes_t
+    self._logits_np = np.empty(logits_t.shape, dtype=np.float32)
+    self._boxes_np = np.empty(boxes_t.shape, dtype=np.float32)
+    self._logits_buf, self._boxes_buf = logits_t.uop.buffer, boxes_t.uop.buffer
+    self._logits_ptr, self._logits_bytes = int(self._logits_buf.get_buf("CUDA")), self._logits_buf.nbytes
+    self._boxes_ptr, self._boxes_bytes = int(self._boxes_buf.get_buf("CUDA")), self._boxes_buf.nbytes
+    in_buf = self._input.uop.buffer
+    self._input_ptr, self._input_bytes = int(in_buf.get_buf("CUDA")), in_buf.nbytes
+    assert self._logits_bytes == self._logits_np.nbytes and self._boxes_bytes == self._boxes_np.nbytes
+    assert self._input_bytes == int(np.prod(self._input_shape)) * 4
+
+  def __call__(self, input_np:np.ndarray|None = None, copy:bool = False) -> tuple[np.ndarray, np.ndarray]:
+    cuda, check = self._cuda, self._check
+    if input_np is not None:
+      arr = np.ascontiguousarray(input_np, dtype=np.float32)
+      if arr.shape != self._input_shape:
+        raise ValueError(f"input shape {arr.shape} does not match captured input shape {self._input_shape}")
+      check(cuda.cuMemcpyHtoDAsync_v2(self._input_ptr, arr.ctypes.data, self._input_bytes, self._stream))
+    check(cuda.cuGraphLaunch(self._graph_exec, self._stream))
+    check(cuda.cuStreamSynchronize(self._stream))
+    check(cuda.cuMemcpyDtoH_v2(self._logits_np.ctypes.data, self._logits_ptr, self._logits_bytes))
+    check(cuda.cuMemcpyDtoH_v2(self._boxes_np.ctypes.data, self._boxes_ptr, self._boxes_bytes))
+    if copy: return self._logits_np.copy(), self._boxes_np.copy()
+    return self._logits_np, self._boxes_np
+
 __all__ = ["RFDETR", "RFDETRConfig", "NANO_CONFIG", "SMALL_CONFIG", "MEDIUM_CONFIG", "LARGE_CONFIG", "CONFIGS",
-           "MODEL_URLS", "bilinear_grid_sample", "position_embedding_sine", "gen_sineembed_for_position", "postprocess"]
+           "MODEL_URLS", "bilinear_grid_sample", "position_embedding_sine", "gen_sineembed_for_position", "postprocess",
+           "RFDETRGraph"]
