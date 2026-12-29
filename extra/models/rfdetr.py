@@ -13,10 +13,11 @@ Weights are loaded from the official HuggingFace safetensors exports
 the RF-DETR reference implementation, so ``load_state_dict`` maps 1:1 (465 tensors
 for nano).
 
-Supported here: RF-DETR detection variants Nano / Small / Medium / Large at their
-native resolution, unpadded inference batches, P4 projector. Not implemented yet:
-other resolutions (positional grid interpolation), P3/P5 projector scales,
-Base/Large-Deprecated (patch 14), segmentation/keypoint heads, training.
+Supported here: RF-DETR detection variants Nano / Small / Medium / Large and RF-DETR-Seg
+Nano / Small at their native resolutions, unpadded inference batches, P4 projector, and
+the instance segmentation head (ConvNeXt depthwise blocks + query MLP + mask einsum) with
+mask postprocessing. Not implemented yet: other resolutions (positional grid interpolation),
+P3/P5 projector scales, Base/Large-Deprecated (patch 14), keypoint heads, training.
 
 Reference: https://github.com/roboflow/rf-detr (Apache-2.0)
 """
@@ -92,6 +93,10 @@ class RFDETRConfig:
   bbox_reparam: bool = True
   decoder_norm_type: str = "LN"
   layer_eps: float = 1e-6               # DINOv2 / projector LayerNorm
+  # segmentation head (RF-DETR-Seg)
+  segmentation_head: bool = False
+  mask_downsample_ratio: int = 4
+  seg_blocks: int | None = None          # defaults to dec_layers like the reference head
 
   @property
   def num_output_classes(self) -> int: return self.num_classes + 1
@@ -111,13 +116,22 @@ NANO_CONFIG = RFDETRConfig()
 SMALL_CONFIG = RFDETRConfig(name="rf-detr-small", resolution=512, positional_encoding_size=32, dec_layers=3)
 MEDIUM_CONFIG = RFDETRConfig(name="rf-detr-medium", resolution=576, positional_encoding_size=36, dec_layers=4)
 LARGE_CONFIG = RFDETRConfig(name="rf-detr-large", resolution=704, positional_encoding_size=44, dec_layers=4)
-CONFIGS = {"rf-detr-nano": NANO_CONFIG, "rf-detr-small": SMALL_CONFIG, "rf-detr-medium": MEDIUM_CONFIG, "rf-detr-large": LARGE_CONFIG}
+SEG_NANO_CONFIG = RFDETRConfig(name="rf-detr-seg-nano", patch_size=12, num_windows=1, resolution=312,
+                                positional_encoding_size=26, dec_layers=4, num_queries=100, num_select=100,
+                                segmentation_head=True)
+SEG_SMALL_CONFIG = RFDETRConfig(name="rf-detr-seg-small", patch_size=12, num_windows=2, resolution=384,
+                                 positional_encoding_size=32, dec_layers=4, num_queries=100, num_select=100,
+                                 segmentation_head=True)
+CONFIGS = {"rf-detr-nano": NANO_CONFIG, "rf-detr-small": SMALL_CONFIG, "rf-detr-medium": MEDIUM_CONFIG, "rf-detr-large": LARGE_CONFIG,
+           "rf-detr-seg-nano": SEG_NANO_CONFIG, "rf-detr-seg-small": SEG_SMALL_CONFIG}
 
 MODEL_URLS = {
   "rf-detr-nano": "https://huggingface.co/Roboflow/rf-detr-nano/resolve/main/model.safetensors",
   "rf-detr-small": "https://huggingface.co/Roboflow/rf-detr-small/resolve/main/model.safetensors",
   "rf-detr-medium": "https://huggingface.co/Roboflow/rf-detr-medium/resolve/main/model.safetensors",
   "rf-detr-large": "https://huggingface.co/Roboflow/rf-detr-large/resolve/main/model.safetensors",
+  "rf-detr-seg-nano": "https://huggingface.co/Roboflow/rf-detr-seg-nano/resolve/main/model.safetensors",
+  "rf-detr-seg-small": "https://huggingface.co/Roboflow/rf-detr-seg-small/resolve/main/model.safetensors",
 }
 
 # ---------------------------------------------------------------------------
@@ -727,7 +741,7 @@ class Transformer:
     self.enc_out_bbox_embed = [MLP(cfg.hidden_dim, cfg.hidden_dim, 4, 3) for _ in range(g)]
 
   def __call__(self, srcs:list[Tensor], pos_embeds:list[Tensor], refpoint_embed:Tensor, query_feat:Tensor,
-               class_embed:Linear, bbox_embed:MLP, return_intermediates:bool=False):
+               class_embed:Linear, bbox_embed:MLP, return_intermediates:bool=False, return_hidden:bool=False):
     cfg = self.cfg
     assert len(srcs) == 1
     src = srcs[0]
@@ -771,6 +785,7 @@ class Transformer:
       refpoints_unsigmoid = ref_l + refpoint_embed_ts
 
     hs, references = self.decoder(tgt, memory, lvl_pos_embed, refpoints_unsigmoid, [(h, w)], return_intermediates=return_intermediates)
+    hs_final = hs[-1] if return_intermediates else hs
     # heads
     outputs_class = class_embed(hs)
     coord_delta = bbox_embed(hs)
@@ -788,7 +803,128 @@ class Transformer:
       out["aux_outputs"] = [{"pred_logits": outputs_class[i], "pred_boxes": outputs_coord[i]} for i in range(cfg.dec_layers - 1)]
       enc_cls = self.enc_out_class_embed[0](memory_ts)
       out["enc_outputs"] = {"pred_logits": enc_cls, "pred_boxes": refpoint_embed_ts}
-    return out
+    return (out, hs_final) if return_hidden else out
+
+# ---------------------------------------------------------------------------
+# Segmentation head (RF-DETR-Seg)
+# ---------------------------------------------------------------------------
+class DepthwiseConvBlock:
+  """ConvNeXt block without MLP subnet from rfdetr.models.heads.segmentation."""
+  def __init__(self, dim:int):
+    self.dim = dim
+    self.dwconv = Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
+    self.norm = LayerNorm(dim, eps=1e-6)
+    self.pwconv1 = Linear(dim, dim)
+    self._optimized, self._half = False, False
+
+  def optimize(self, half:bool=False) -> None:
+    if self._optimized: return
+    self.pwconv1.optimize(half)
+    # (C,1,3,3) -> nine (1,1,1,C) per-tap channel broadcasts for an NHWC depthwise conv
+    w = self.dwconv.weight.reshape(self.dim, 9)
+    self._dw_w = [w[:, i].reshape(1, 1, 1, self.dim).contiguous().realize() for i in range(9)]
+    self._dw_b = self.dwconv.bias.reshape(1, 1, 1, self.dim).contiguous().realize()
+    self._half, self._optimized = half, True
+
+  def forward_nhwc(self, x:Tensor) -> Tensor:
+    B, H, W, C = x.shape
+    xp = x.pad(((0, 0), (1, 1), (1, 1), (0, 0)))
+    y = xp[:, 0:H, 0:W, :] * self._dw_w[0]
+    for i in range(1, 9):
+      kh, kw = i // 3, i % 3
+      y = y + xp[:, kh:kh + H, kw:kw + W, :] * self._dw_w[i]
+    y = y + self._dw_b
+    y = self.norm(y)
+    y = self.pwconv1(y)
+    y = y.gelu(approximate="none")
+    return y + x
+
+  def __call__(self, x:Tensor) -> Tensor:
+    if self._optimized:
+      return self.forward_nhwc(x.permute(0, 2, 3, 1).contiguous()).permute(0, 3, 1, 2)
+    inp = x
+    x = self.dwconv(x)                          # N,C,H,W
+    x = x.permute(0, 2, 3, 1)                    # N,H,W,C
+    x = self.norm(x)
+    x = self.pwconv1(x)
+    x = x.gelu(approximate="none")
+    x = x.permute(0, 3, 1, 2)
+    return x + inp
+
+class SegMLPBlock:
+  """RF-DETR segmentation query MLP block with residual connection."""
+  def __init__(self, dim:int):
+    self.norm_in = LayerNorm(dim)
+    # index 1 stays unused to match the reference ModuleList [Linear, GELU, Linear] state-dict keys
+    self.layers = [Linear(dim, dim * 4), None, Linear(dim * 4, dim)]
+
+  def __call__(self, x:Tensor) -> Tensor:
+    inp = x
+    x = self.norm_in(x)
+    x = self.layers[0](x).gelu(approximate="none")
+    x = self.layers[2](x)
+    return x + inp
+
+class SegmentationHead:
+  def __init__(self, in_dim:int, num_blocks:int, bottleneck_ratio:int|None=1, downsample_ratio:int=4):
+    self.downsample_ratio = downsample_ratio
+    self.interaction_dim = in_dim // bottleneck_ratio if bottleneck_ratio is not None else in_dim
+    self.blocks = [DepthwiseConvBlock(in_dim) for _ in range(num_blocks)]
+    self.spatial_features_proj = Conv2d(in_dim, self.interaction_dim, kernel_size=1, bias=True) \
+      if bottleneck_ratio is not None else None
+    self.query_features_block = SegMLPBlock(in_dim)
+    self.query_features_proj = Linear(in_dim, self.interaction_dim) if bottleneck_ratio is not None else None
+    self.bias = Tensor.zeros(1)
+    self._optimized, self._half = False, False
+
+  def optimize(self, half:bool=False) -> None:
+    if self._optimized: return
+    for block in self.blocks: block.optimize(half)
+    self.query_features_block.layers[0].optimize(half)
+    self.query_features_block.layers[2].optimize(half)
+    if self.query_features_proj is not None: self.query_features_proj.optimize(half)
+    if self.spatial_features_proj is not None:
+      out_c, in_c = self.spatial_features_proj.weight.shape[:2]
+      w = self.spatial_features_proj.weight.reshape(out_c, in_c).transpose().contiguous()  # (in,out)
+      self._spatial_w = (w.half() if half else w).contiguous().realize()
+      self._spatial_b = self.spatial_features_proj.bias.contiguous().realize()
+    self.bias = self.bias.contiguous().realize()
+    self._half, self._optimized = half, True
+
+  def __call__(self, spatial_features:Tensor, query_features, image_size:tuple[int, int]) -> Tensor:
+    if isinstance(query_features, (list, tuple)): query_features = query_features[-1]
+    th, tw = image_size[0] // self.downsample_ratio, image_size[1] // self.downsample_ratio
+    if not self._optimized:
+      x = spatial_features.interpolate(size=(th, tw), mode="linear", align_corners=False)
+      for block in self.blocks: x = block(x)
+      if self.spatial_features_proj is not None: x = self.spatial_features_proj(x)
+      qf = self.query_features_block(query_features)
+      if self.query_features_proj is not None: qf = self.query_features_proj(qf)
+      B, N, C = qf.shape
+      H, W = x.shape[2:]
+      mask_logits = qf.matmul(x.reshape(B, C, H * W)).reshape(B, N, H, W)
+      return mask_logits + self.bias
+
+    x = spatial_features.interpolate(size=(th, tw), mode="linear", align_corners=False)
+    x = x.permute(0, 2, 3, 1).contiguous()                      # NHWC for the ConvNeXt blocks
+    for block in self.blocks: x = block.forward_nhwc(x)
+    B, H, W, C = x.shape
+    xm = x.reshape(B * H * W, C)
+    if self.spatial_features_proj is not None:
+      if self._half: y = xm.half().dot(self._spatial_w, dtype=dtypes.float32) + self._spatial_b
+      else: y = xm.linear(self._spatial_w, self._spatial_b)
+      sp = y.reshape(B, H, W, self.interaction_dim)
+    else:
+      sp = x
+    qf = self.query_features_block(query_features)
+    if self.query_features_proj is not None: qf = self.query_features_proj(qf)
+    B, N, C = qf.shape
+    sp_t = sp.reshape(B, H * W, C).transpose(1, 2).contiguous()  # B,C,HW
+    if self._half:
+      mask_logits = qf.half().dot(sp_t.half(), dtype=dtypes.float32).reshape(B, N, H, W)
+    else:
+      mask_logits = qf.dot(sp_t).reshape(B, N, H, W)
+    return mask_logits + self.bias
 
 # ---------------------------------------------------------------------------
 # Top-level detector
@@ -802,12 +938,21 @@ class RFDETR:
     self.bbox_embed = MLP(cfg.hidden_dim, cfg.hidden_dim, 4, 3)
     self.refpoint_embed = Embedding(cfg.num_queries * cfg.group_detr, 4)
     self.query_feat = Embedding(cfg.num_queries * cfg.group_detr, cfg.hidden_dim)
+    if cfg.segmentation_head:
+      self.segmentation_head = SegmentationHead(cfg.hidden_dim, cfg.seg_blocks or cfg.dec_layers,
+                                                downsample_ratio=cfg.mask_downsample_ratio)
 
   def __call__(self, pixel_values:Tensor, return_intermediates:bool=False):
     cfg = self.cfg
     raw_feats = self.backbone[0](pixel_values)
     B, _, h, w = raw_feats[0].shape
     pos = [_cached_position_embedding(h, w, cfg.hidden_dim // 2).expand(B, -1, -1, -1)]
+    if cfg.segmentation_head:
+      out, hs_final = self.transformer(raw_feats, pos, self.refpoint_embed.weight, self.query_feat.weight,
+                                       self.class_embed, self.bbox_embed, return_intermediates=return_intermediates,
+                                       return_hidden=True)
+      out["pred_masks"] = self.segmentation_head(raw_feats[0], hs_final, (cfg.resolution, cfg.resolution))
+      return out
     return self.transformer(raw_feats, pos, self.refpoint_embed.weight, self.query_feat.weight,
                             self.class_embed, self.bbox_embed, return_intermediates=return_intermediates)
 
@@ -850,6 +995,7 @@ class RFDETR:
       elif isinstance(obj, (PatchEmbeddings, ConvX)): obj.optimize(half)
     for obj in objects:
       if isinstance(obj, Linear): obj.optimize(half)
+    if self.cfg.segmentation_head: self.segmentation_head.optimize(half)
 
   @staticmethod
   def load_weights(model:"RFDETR", weights_path:str|None=None, fp16:bool|None=None) -> list[Tensor]:
@@ -864,16 +1010,39 @@ class RFDETR:
     model.optimize(half=fp16)
     return ret
 
+def _upsample_masks_bilinear(masks:np.ndarray, out_h:int, out_w:int) -> np.ndarray:
+  """(K,Hm,Wm) float32 mask logits -> (K,out_h,out_w) bool, matching torch F.interpolate(bilinear, align_corners=False)>0."""
+  K, H, W = masks.shape
+  if K == 0: return np.zeros((0, out_h, out_w), dtype=bool)
+  ys = (np.arange(out_h, dtype=np.float32) + 0.5) * (H / out_h) - 0.5
+  xs = (np.arange(out_w, dtype=np.float32) + 0.5) * (W / out_w) - 0.5
+  ys = np.maximum(ys, 0.0); xs = np.maximum(xs, 0.0)
+  y0 = np.minimum(np.floor(ys).astype(np.int64), H - 1); x0 = np.minimum(np.floor(xs).astype(np.int64), W - 1)
+  y1 = np.minimum(y0 + 1, H - 1); x1 = np.minimum(x0 + 1, W - 1)
+  wy = (ys - y0).astype(np.float32); wx = (xs - x0).astype(np.float32)
+  wy0 = (1.0 - wy)[None, :, None]; wy1 = wy[None, :, None]
+  wx0 = (1.0 - wx)[None, None, :]; wx1 = wx[None, None, :]
+  out = np.empty((K, out_h, out_w), dtype=bool)
+  for k0 in range(0, K, 16):
+    v = masks[k0:k0 + 16]
+    vx = v[:, :, x0] * wx0 + v[:, :, x1] * wx1
+    out[k0:k0 + 16] = (vx[:, y0, :] * wy0 + vx[:, y1, :] * wy1) > 0.0
+  return out
+
 def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 384), num_select:int = 300,
                 threshold:float|None = None) -> dict[str, np.ndarray]:
   """Decode raw outputs into top-k detections in pixel xyxy boxes.
 
   Returns dict with scores, labels, boxes (N,4 xyxy), query_indices, sorted by score descending.
+  For segmentation outputs (``pred_masks`` present) also returns ``masks``: (N,H,W) bool masks
+  upsampled bilinearly to the model input resolution and thresholded at logit > 0.
   """
   H, W = image_size
   logits, boxes = outputs["pred_logits"], outputs["pred_boxes"]
   logits_np = logits.numpy() if isinstance(logits, Tensor) else np.asarray(logits)
   boxes_np = boxes.numpy() if isinstance(boxes, Tensor) else np.asarray(boxes)
+  masks_raw = outputs.get("pred_masks")
+  masks_np = (masks_raw.numpy() if isinstance(masks_raw, Tensor) else np.asarray(masks_raw)) if masks_raw is not None else None
   res = []
   for b in range(logits_np.shape[0]):
     logit_b = logits_np[b].astype(np.float32)                       # (Q,C)
@@ -915,7 +1084,10 @@ def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 38
     if threshold is not None:
       keep = s > threshold
       s, l, qi, xyxy = s[keep], l[keep], qi[keep], xyxy[keep]
-    res.append({"scores": s, "labels": l, "boxes": xyxy, "query_indices": qi})
+    r = {"scores": s, "labels": l, "boxes": xyxy, "query_indices": qi}
+    if masks_np is not None:
+      r["masks"] = _upsample_masks_bilinear(masks_np[b][qi].astype(np.float32), H, W)
+    res.append(r)
   return res[0] if len(res) == 1 else res
 
 class RFDETRGraph:
@@ -937,17 +1109,27 @@ class RFDETRGraph:
     self._input_shape = tuple(input_shape)
     self._input = Tensor.zeros(*self._input_shape, dtype=dtypes.float32, device="CUDA").realize()
 
-    @TinyJit
-    def run(inp:Tensor):
-      out = model(inp)
-      logits = out["pred_logits"].contiguous()
-      boxes = out["pred_boxes"].contiguous()
-      Tensor.realize(logits, boxes)
-      return logits, boxes
+    if cfg.segmentation_head:
+      @TinyJit
+      def run(inp:Tensor):
+        out = model(inp)
+        logits = out["pred_logits"].contiguous()
+        boxes = out["pred_boxes"].contiguous()
+        masks = out["pred_masks"].contiguous()
+        Tensor.realize(logits, boxes, masks)
+        return logits, boxes, masks
+    else:
+      @TinyJit
+      def run(inp:Tensor):
+        out = model(inp)
+        logits = out["pred_logits"].contiguous()
+        boxes = out["pred_boxes"].contiguous()
+        Tensor.realize(logits, boxes)
+        return logits, boxes
     self._jit = run
     for _ in range(warmup):
-      l, b = run(self._input)
-      l.numpy()
+      res = run(self._input)
+      res[0].numpy()
 
     dev = Device["CUDA"]
     self._stream = dev.streams[0]
@@ -955,23 +1137,30 @@ class RFDETRGraph:
     check(cuda.cuStreamSynchronize(self._stream))
     graph, graph_exec = cuda.CUgraph(), cuda.CUgraphExec()
     check(cuda.cuStreamBeginCapture(self._stream))
-    logits_t, boxes_t = run(self._input)
+    captured = run(self._input)
     check(cuda.cuStreamEndCapture(self._stream, ctypes.byref(graph)))
     check(cuda.cuGraphInstantiateWithFlags(ctypes.byref(graph_exec), graph, 0))
     self._graph, self._graph_exec = graph, graph_exec
     # keep the output tensors/models alive: the captured graph writes into their fixed buffers
+    logits_t, boxes_t = captured[0], captured[1]
     self._logits_t, self._boxes_t = logits_t, boxes_t
     self._logits_np = np.empty(logits_t.shape, dtype=np.float32)
     self._boxes_np = np.empty(boxes_t.shape, dtype=np.float32)
     self._logits_buf, self._boxes_buf = logits_t.uop.buffer, boxes_t.uop.buffer
     self._logits_ptr, self._logits_bytes = int(self._logits_buf.get_buf("CUDA")), self._logits_buf.nbytes
     self._boxes_ptr, self._boxes_bytes = int(self._boxes_buf.get_buf("CUDA")), self._boxes_buf.nbytes
+    self._masks_t = captured[2] if cfg.segmentation_head else None
+    if self._masks_t is not None:
+      self._masks_np = np.empty(self._masks_t.shape, dtype=np.float32)
+      self._masks_buf = self._masks_t.uop.buffer
+      self._masks_ptr, self._masks_bytes = int(self._masks_buf.get_buf("CUDA")), self._masks_buf.nbytes
+      assert self._masks_bytes == self._masks_np.nbytes
     in_buf = self._input.uop.buffer
     self._input_ptr, self._input_bytes = int(in_buf.get_buf("CUDA")), in_buf.nbytes
     assert self._logits_bytes == self._logits_np.nbytes and self._boxes_bytes == self._boxes_np.nbytes
     assert self._input_bytes == int(np.prod(self._input_shape)) * 4
 
-  def __call__(self, input_np:np.ndarray|None = None, copy:bool = False) -> tuple[np.ndarray, np.ndarray]:
+  def __call__(self, input_np:np.ndarray|None = None, copy:bool = False):
     cuda, check = self._cuda, self._check
     if input_np is not None:
       arr = np.ascontiguousarray(input_np, dtype=np.float32)
@@ -982,9 +1171,14 @@ class RFDETRGraph:
     check(cuda.cuStreamSynchronize(self._stream))
     check(cuda.cuMemcpyDtoH_v2(self._logits_np.ctypes.data, self._logits_ptr, self._logits_bytes))
     check(cuda.cuMemcpyDtoH_v2(self._boxes_np.ctypes.data, self._boxes_ptr, self._boxes_bytes))
+    if self._masks_t is not None:
+      check(cuda.cuMemcpyDtoH_v2(self._masks_np.ctypes.data, self._masks_ptr, self._masks_bytes))
+      if copy: return self._logits_np.copy(), self._boxes_np.copy(), self._masks_np.copy()
+      return self._logits_np, self._boxes_np, self._masks_np
     if copy: return self._logits_np.copy(), self._boxes_np.copy()
     return self._logits_np, self._boxes_np
 
-__all__ = ["RFDETR", "RFDETRConfig", "NANO_CONFIG", "SMALL_CONFIG", "MEDIUM_CONFIG", "LARGE_CONFIG", "CONFIGS",
+__all__ = ["RFDETR", "RFDETRConfig", "NANO_CONFIG", "SMALL_CONFIG", "MEDIUM_CONFIG", "LARGE_CONFIG",
+           "SEG_NANO_CONFIG", "SEG_SMALL_CONFIG", "CONFIGS",
            "MODEL_URLS", "bilinear_grid_sample", "position_embedding_sine", "gen_sineembed_for_position", "postprocess",
            "RFDETRGraph"]

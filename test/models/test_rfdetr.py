@@ -38,6 +38,26 @@ class TestRFDETR(unittest.TestCase):
     self.assertTrue(np.isfinite(out["pred_logits"].numpy()).all())
     self.assertTrue(np.isfinite(out["pred_boxes"].numpy()).all())
 
+  def test_segmentation_tiny_config(self):
+    cfg = RFDETRConfig(vit_depth=2, hidden_size=32, vit_heads=2, patch_size=4, num_windows=1,
+                       out_feature_indexes=(1, 2), resolution=16, positional_encoding_size=4, hidden_dim=16,
+                       projector_blocks=1, dec_layers=2, dim_feedforward=32, sa_nheads=2, ca_nheads=2, dec_n_points=2,
+                       num_queries=4, num_select=4, num_classes=4, group_detr=2, segmentation_head=True,
+                       mask_downsample_ratio=2)
+    model = RFDETR(cfg)
+    x = Tensor.randn(1, 3, 16, 16)
+    # unoptimized reference path
+    out = model(x)
+    self.assertEqual(out["pred_masks"].shape, (1, 4, 8, 8))
+    self.assertTrue(np.isfinite(out["pred_masks"].numpy()).all())
+    # optimized NHWC path (fp32 and fp16)
+    for half in (False, True):
+      model = RFDETR(cfg)
+      model.optimize(half=half)
+      out = model(x)
+      self.assertEqual(out["pred_masks"].shape, (1, 4, 8, 8))
+      self.assertTrue(np.isfinite(out["pred_masks"].numpy()).all())
+
   def test_postprocess(self):
     logits = Tensor([[[2.0, 0.0, -1.0], [0.0, 1.5, 0.0]]])       # (1, 2 queries, 3 classes)
     boxes = Tensor([[[0.5, 0.5, 0.5, 0.5], [0.25, 0.75, 0.2, 0.4]]])  # cxcywh normalized
@@ -47,6 +67,23 @@ class TestRFDETR(unittest.TestCase):
     np.testing.assert_allclose(res["boxes"], [[25, 25, 75, 75], [15, 55, 35, 95]], atol=1e-5)
     self.assertAlmostEqual(float(res["scores"][0]), 1 / (1 + np.exp(-2.0)), places=5)
     self.assertAlmostEqual(float(res["scores"][1]), 1 / (1 + np.exp(-1.5)), places=5)
+
+  def test_postprocess_masks(self):
+    logits = Tensor([[[2.0, 0.0], [0.0, 1.5]]])                     # (1, 2 queries, 2 classes)
+    boxes = Tensor([[[0.5, 0.5, 0.5, 0.5], [0.25, 0.75, 0.2, 0.4]]])
+    masks = Tensor.zeros(1, 2, 4, 4)
+    masks = masks + Tensor([[[[1.0]]]])                             # query 0 positive everywhere
+    masks = masks + Tensor([[[[0.0]], [[-1.0]]]])                   # query 1 negative everywhere
+    res = postprocess({"pred_logits": logits, "pred_boxes": boxes, "pred_masks": masks},
+                      image_size=(8, 8), num_select=2)
+    self.assertEqual(res["masks"].shape, (2, 8, 8))
+    self.assertEqual(res["masks"].dtype, np.bool_)
+    self.assertTrue(res["masks"][0].all())
+    self.assertFalse(res["masks"][1].any())
+    res2 = postprocess({"pred_logits": logits, "pred_boxes": boxes, "pred_masks": masks},
+                       image_size=(8, 8), num_select=2, threshold=0.85)
+    self.assertEqual(len(res2["scores"]), 1)
+    self.assertEqual(res2["masks"].shape, (1, 8, 8))
 
 if __name__ == "__main__":
   unittest.main()
