@@ -38,6 +38,47 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
         if ((size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None and
             resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= size*TC_MIN_GLOBALS.value, False)): split(0, size, AxisType.UPCAST)
       else: # attempt to upcast M, N, local N
+        # Turing WMMA (m16n8k8) fragments are small; larger M/N tiles reuse loaded fragments.
+        # TC_OPT>=2 enables this adaptive tiling used by the fp16 inference path.
+        if TC_OPT.value >= 2 and not TC_MIN_GLOBALS:
+          try:
+            def rsz(i:int) -> int: return int(rngs[i].src[0].arg)
+            n_res, m_res = rsz(0), rsz(1)
+            own = {tk.rngs.index(rngs[0]), tk.rngs.index(rngs[1])}
+            extra = prod(int(tk.full_shape[i]) for i in tk.axes_of(AxisType.GLOBAL) if i not in own)
+            n_choice = None
+            for nup, nloc in [(4,2),(4,4),(5,2),(5,4),(3,4),(3,2),(2,4),(4,1),(5,1),(3,1),(2,2),(8,2),(8,1),(2,1),(1,4),(1,2),(4,8),(1,1)]:
+              if n_res % (nup*nloc) == 0 and n_res // (nup*nloc) > 1: n_choice = (nup, nloc); break
+            if n_choice is None:
+              for nup, nloc in [(4,2),(4,4),(5,2),(5,4),(3,4),(3,2),(2,4),(2,2),(4,1),(5,1),(3,1),(2,1),(1,4),(1,2),(1,1)]:
+                if n_res % (nup*nloc) == 0: n_choice = (nup, nloc); break
+            nup, nloc = n_choice if n_choice is not None else (1, 1)
+            n_blocks = n_res // (nup*nloc)
+            m_choice = None
+            for mup in [5,4,3,2]:
+              if nup*mup <= 20 and m_res % mup == 0 and (mup <= 2 or extra*(m_res//mup)*n_blocks*nloc >= 64):
+                m_choice = (mup, m_res); break
+            if m_choice is None:
+              for mup in ([4,2] if nup >= 4 else [8,4,2]):
+                if nup*mup > 16: continue
+                padded = ((m_res + mup - 1)//mup)*mup
+                if padded >= 4*m_res: continue
+                if extra*(padded//mup)*n_blocks*nloc >= 64: m_choice = (mup, padded); break
+            if m_choice is None: m_choice = (1, m_res)
+            mup, m_padded = m_choice
+            def do_split(idx:int, size:int, atype:AxisType) -> None:
+              if size <= 1: return
+              if int(rngs[idx].src[0].arg) % size != 0: raise KernelOptError("cannot split")
+              rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
+            do_split(0, nup, AxisType.UPCAST)
+            do_split(0, nloc, AxisType.LOCAL)
+            if m_padded != m_res:
+              rngs[1] = tk.apply_opt(Opt(OptOps.PADTO, tk.rngs.index(rngs[1]), mup))
+            do_split(1, mup, AxisType.UPCAST)
+            return tk
+          except (KernelOptError, ValueError):
+            tk = k.copy()
+            rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, TC_OPT.value, USE_TC.value)))
         for i in [1,0]:
           if (size:=next(filter(lambda sz: rngs[i].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(i, size, AxisType.UPCAST)
         if (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(0, size, AxisType.LOCAL)
@@ -78,6 +119,16 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
             return k
 
   # are we grouping? (requires local shape support)
+  # small/odd-length reductions (e.g. windowed attention softmax over 145/257): pad to a 32-lane
+  # grouped reduction so threads coalesce along the reduction axis instead of serializing per row
+  if k.reduceop is not None and TC_OPT.value >= 2 and len(red_axes:=k.axes_of(AxisType.WEAK, reduce=True)) == 1:
+    if isinstance((sz:=k.full_shape[red_axes[0]]), int) and 16 < sz <= 300 and sz % 4 != 0 and not k.group_for_reduces:
+      try:
+        k.apply_opt(Opt(OptOps.PADTO, red_axes[0], 32))
+        red_axes = k.axes_of(AxisType.WEAK, reduce=True)
+        k.apply_opt(Opt(OptOps.SPLIT, red_axes[0], (32, AxisType.LOCAL, True)))
+        return k
+      except KernelOptError: pass
   if resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) <= (240 if k.ren.target.device == "QCOM" else 2048), False):
     for axis in k.axes_of(AxisType.WEAK, reduce=True)[:3]:
       try:
@@ -109,9 +160,11 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   for axis in to_upcast[::-1]: k.apply_opt(Opt(OptOps.SPLIT, axis, (0, AxisType.UPCAST)))
 
   # potentially do more upcasts of non reduce axes based on a heuristic
+  # (for inference TC_OPT>=2, keep reduction parallelism on CUDA instead of serializing rows)
   is_dsp = k.ren.target.device == "DSP"
   upcasted_axis: set[int] = set()
-  while resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) >= 1024) and (k.upcast_size() < 32):
+  while k.reduceop is None or TC_OPT.value < 2:
+    if not (resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) >= 1024) and (k.upcast_size() < 32)): break
     xb_choices = []
     # consider all upcastable axes with 3 or 4 upcast (128 on the DSP)
     for axis, upcast_amount in itertools.product(k.upcastable_dims(), ([128] if not len(upcasted_axis) else []) if is_dsp else [3,4]):
@@ -149,8 +202,9 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
         k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (4, AxisType.UPCAST)))
   except KernelOptError: pass
 
-  # if nothing at all is upcasted and it's easy to, do an upcast
-  if not k.axes_of(AxisType.UPCAST) and (axes:=k.upcastable_dims()) and k.full_shape[axes[-1]] % 4 == 0:
+  # final upcast of a non-reduce axis is a win for elementwise kernels, but reductions on CUDA want
+  # more parallel work items (TC_OPT>=2 inference path)
+  if not k.axes_of(AxisType.UPCAST) and not (k.reduceop is not None and TC_OPT.value >= 2) and (axes:=k.upcastable_dims()) and k.full_shape[axes[-1]] % 4 == 0:
     k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (4, AxisType.UPCAST)))
 
   # **** local groups ****

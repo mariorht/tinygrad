@@ -13,7 +13,7 @@ import time
 import numpy as np
 from PIL import Image, ImageDraw
 
-from tinygrad import Tensor
+from tinygrad import Tensor, TinyJit
 from tinygrad.helpers import fetch
 from extra.models.rfdetr import CONFIGS, MODEL_URLS, RFDETR, postprocess
 
@@ -50,6 +50,8 @@ def main():
   parser.add_argument("--weights", type=str, default=None, help="local safetensors weights (default: download)")
   parser.add_argument("--threshold", type=float, default=0.5, help="confidence threshold")
   parser.add_argument("--output", type=str, default=None, help="optional path to save an annotated image")
+  parser.add_argument("--fp32", action="store_true", help="disable fp16 Tensor Core weights/matmuls")
+  parser.add_argument("--eager", action="store_true", help="disable TinyJit (slower per image, lower first-call latency)")
   args = parser.parse_args()
 
   image_path = args.image or fetch(SAMPLE_URL)
@@ -60,16 +62,27 @@ def main():
   model = RFDETR(cfg)
   weights = args.weights or fetch(MODEL_URLS[cfg.name])
   t0 = time.perf_counter()
-  RFDETR.load_weights(model, weights)
+  RFDETR.load_weights(model, weights, fp16=not args.fp32)
   t_load = time.perf_counter() - t0
 
   x = preprocess_image(image, cfg.resolution)
   t0 = time.perf_counter()
-  outputs = model(x)
-  outputs["pred_logits"].realize()
+  if args.eager:
+    outputs = model(x)
+    Tensor.realize(outputs["pred_logits"], outputs["pred_boxes"])
+    logits, boxes_t = outputs["pred_logits"], outputs["pred_boxes"]
+  else:
+    @TinyJit
+    def run(inp):
+      out = model(inp)
+      Tensor.realize(out["pred_logits"], out["pred_boxes"])
+      return out["pred_logits"], out["pred_boxes"]
+    logits, boxes_t = run(x)
+    logits.realize()
   t_fwd = time.perf_counter() - t0
 
-  det = postprocess(outputs, image_size=(cfg.resolution, cfg.resolution), num_select=cfg.num_select, threshold=args.threshold)
+  det = postprocess({"pred_logits": logits, "pred_boxes": boxes_t}, image_size=(cfg.resolution, cfg.resolution),
+                    num_select=cfg.num_select, threshold=args.threshold)
   # boxes come back in model-input pixels; scale to the original image
   boxes = det["boxes"].copy()
   boxes[:, [0, 2]] *= orig_w / cfg.resolution

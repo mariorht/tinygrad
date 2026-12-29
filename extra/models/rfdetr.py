@@ -22,7 +22,7 @@ Reference: https://github.com/roboflow/rf-detr (Apache-2.0)
 """
 from __future__ import annotations
 
-import math
+import functools, math
 from dataclasses import dataclass
 
 import numpy as np
@@ -32,6 +32,7 @@ from tinygrad.dtype import DType
 from tinygrad.helpers import fetch
 from tinygrad.nn import Conv2d, Embedding, LayerNorm
 from tinygrad.nn.state import get_state_dict, load_state_dict, safe_load
+from tinygrad.uop.ops import UOp, Ops, KernelInfo, AxisType
 
 class Linear:
   """Inference-friendly Linear: same (out,in) parameter layout for loading, but can be
@@ -159,6 +160,25 @@ def _meshgrid_ij(width:int, height:int) -> tuple[Tensor, Tensor]:
   grid_y = ys.reshape(height, 1).expand(height, width)
   grid_x = xs.reshape(1, width).expand(height, width)
   return grid_y, grid_x
+
+@functools.cache
+def _topk_perm_kernel(out:UOp, scores:UOp, B:int, N:int) -> UOp:
+  """Rank each score against all the others and scatter the token index to its rank slot.
+  One kernel, O(N^2) comparisons; returns the full sorted permutation (N per batch)."""
+  b = UOp.range(B, 0, AxisType.WEAK)
+  i = UOp.range(N, 1, AxisType.WEAK)
+  j = UOp.range(N, 2, AxisType.WEAK)
+  si, sj = scores[b, i], scores[b, j]
+  better = (sj > si) | ((sj == si) & (j < i))
+  rank = better.cast(dtypes.int32).reduce(j, arg=Ops.ADD)
+  return out[b, rank].store(i.cast(dtypes.int32)).end(i, b).sink(arg=KernelInfo(f"topk_perm_{B}_{N}"))
+
+def _fast_topk_indices(scores:Tensor, k:int) -> Tensor:
+  """(B,N) scores -> (B,k) int32 top-k indices, descending by score, ties by lower index."""
+  B, N = scores.shape
+  out = Tensor.empty(B, N, dtype=dtypes.int32, device=scores.device)
+  out, *_ = Tensor.custom_kernel(out, scores, fxn=functools.partial(_topk_perm_kernel, B=B, N=N))
+  return out[:, :k]
 
 # ---------------------------------------------------------------------------
 # Bilinear grid_sample (padding_mode="zeros", align_corners=False)
@@ -290,6 +310,9 @@ class Dinov2SelfAttention:
     if self._half:
       attn = q.dot(k.transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(self.head_dim)
       out = attn.softmax(axis=-1).half().dot(v, dtype=dtypes.float32)
+      # force a separate AV output buffer: otherwise the following head transpose/out_proj fuses into
+      # the AV matmul and tinygrad picks a much slower non-tiled kernel for the whole fused op
+      out = out.contiguous()
     else:
       attn = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
       out = attn.softmax(axis=-1) @ v
@@ -421,16 +444,22 @@ class ConvX:
     else:
       B, C, H, W = x.shape
       out_c = self._w.shape[1]
+      xh = x.half() if self._half else x
       if self._w.shape[0] == C:
-        xm = x.permute(0, 2, 3, 1).reshape(B * H * W, C)
+        xm = xh.permute(0, 2, 3, 1).reshape(B * H * W, C).contiguous()
       else:
         # 3x3 conv stride 1 pad 1 via im2col + GEMM (Tensor Cores in fp16)
-        xp = x.pad(((0, 0), (0, 0), (1, 1), (1, 1))).permute(0, 2, 3, 1)   # B, H+2, W+2, C
+        xp = xh.pad(((0, 0), (0, 0), (1, 1), (1, 1))).permute(0, 2, 3, 1)   # B, H+2, W+2, C
         patches = Tensor.cat(*[xp[:, i:i + H, j:j + W, :] for i in range(3) for j in range(3)], dim=-1)
-        xm = patches.reshape(B * H * W, 9 * C)
-      y = xm.half().dot(self._w, dtype=dtypes.float32) if self._half else xm.linear(self._w, None)
-      out = y.reshape(B, H, W, out_c).permute(0, 3, 1, 2)
-      if self.bn is not None: out = self.bn(out)
+        xm = patches.reshape(B * H * W, 9 * C).contiguous()
+      y = xm.dot(self._w, dtype=dtypes.float32) if self._half else xm.linear(self._w, None)
+      out = y.reshape(B, H, W, out_c)
+      if self.bn is not None:
+        out = out.layernorm(axis=-1, eps=self.bn.eps) * self.bn.weight + self.bn.bias
+      if self.act == "silu": out = out.silu()
+      elif self.act == "relu": out = out.relu()
+      else: raise ValueError(f"unsupported activation {self.act}")
+      return out.permute(0, 3, 1, 2)
     if self.act == "silu": return out.silu()
     if self.act == "relu": return out.relu()
     raise ValueError(f"unsupported activation {self.act}")
@@ -589,6 +618,7 @@ class MultiheadAttention:
     if self._half:
       attn = qp.dot(kp.transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(hd)
       out = attn.softmax(axis=-1).half().dot(vp, dtype=dtypes.float32)
+      out = out.contiguous()  # keep the AV matmul separate from the head transpose/out_proj layout conversion
     else:
       attn = (qp @ kp.transpose(-2, -1)) / math.sqrt(hd)
       out = attn.softmax(axis=-1) @ vp
@@ -712,9 +742,11 @@ class Transformer:
     # two-stage query selection (group 0 only at inference)
     prenorm = self.enc_output[0](output_memory)
     enc_logits = self.enc_out_class_embed[0](self.enc_output_norm[0](prenorm))
-    scores = enc_logits.max(axis=-1)                                   # B, h*w
+    # keep the class-embed GEMM separate: tinygrad otherwise fuses the following max reduction
+    # into the dot and drops Tensor Core lowering, making it ~30x slower
+    scores = enc_logits.contiguous().max(axis=-1)                      # B, h*w
     topk = min(cfg.num_queries, h * w)
-    _, idx = scores.topk(topk, dim=1)
+    idx = _fast_topk_indices(scores, topk)
     idx3 = idx.reshape(B, topk, 1).expand(B, topk, C)
     prenorm_sel = prenorm.gather(1, idx3)
     proposals_sel = proposals.gather(1, idx.reshape(B, topk, 1).expand(B, topk, 4))
@@ -812,8 +844,14 @@ class RFDETR:
       if isinstance(obj, Linear): obj.optimize(half)
 
   @staticmethod
-  def load_weights(model:"RFDETR", weights_path:str|None=None, fp16:bool=False) -> list[Tensor]:
+  def load_weights(model:"RFDETR", weights_path:str|None=None, fp16:bool|None=None) -> list[Tensor]:
     if weights_path is None: weights_path = fetch(model.cfg.weight_url)
+    if fp16 is None:
+      from tinygrad import Device
+      try:
+        arch = getattr(Device[Device.DEFAULT], "arch", "")
+        fp16 = Device.DEFAULT.split(":")[0] == "CUDA" and int(arch[3:]) >= 75
+      except Exception: fp16 = False
     ret = load_state_dict(model, safe_load(weights_path), strict=True, verbose=False)
     model.optimize(half=fp16)
     return ret
@@ -826,22 +864,30 @@ def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 38
   """
   H, W = image_size
   logits, boxes = outputs["pred_logits"], outputs["pred_boxes"]
-  B, Q, C = logits.shape
-  prob = logits.sigmoid().reshape(B, Q * C)
-  order = prob.argsort(dim=1, descending=True)
-  if num_select is not None:
-    order = order[:, :min(num_select, Q * C)]
-  idx = order.reshape(B, -1)
-  scores = prob.gather(1, idx)
-  query_idx = idx // C
-  labels = idx % C
-  sel_boxes = boxes.gather(1, query_idx.reshape(B, -1, 1).expand(B, idx.shape[1], 4))
+  logits_np = logits.numpy() if isinstance(logits, Tensor) else np.asarray(logits)
+  boxes_np = boxes.numpy() if isinstance(boxes, Tensor) else np.asarray(boxes)
   res = []
-  for b in range(B):
-    s = scores[b].numpy()
-    l = labels[b].numpy()
-    qi = query_idx[b].numpy()
-    bx = sel_boxes[b].numpy()
+  for b in range(logits_np.shape[0]):
+    logit_b = logits_np[b].astype(np.float32)                       # (Q,C)
+    box_b = boxes_np[b].astype(np.float32)                         # (Q,4)
+    prob = 1.0 / (1.0 + np.exp(-logit_b))
+    flat = prob.reshape(-1)
+    n_select = flat.size if num_select is None else min(num_select, flat.size)
+    Q = logit_b.shape[1]
+    if n_select < flat.size:
+      # exact top-n_select with stable descending order (ties keep lower flat index):
+      # O(N) partition + sort only the selected entries instead of sorting all Q*C scores
+      thr = np.partition(flat, flat.size - n_select)[flat.size - n_select]
+      above = np.flatnonzero(flat > thr)
+      eq = np.flatnonzero(flat == thr)[:n_select - above.size]
+      part = np.concatenate((above, eq)) if eq.size else above
+      order = part[np.lexsort((part, -flat[part]))]
+    else:
+      order = np.argsort(-flat, kind="stable")
+    s = flat[order]
+    qi = order // Q
+    l = order % Q
+    bx = box_b[qi]
     cx, cy, bw, bh = bx[:, 0], bx[:, 1], bx[:, 2], bx[:, 3]
     xyxy = np.stack([(cx - bw / 2) * W, (cy - bh / 2) * H, (cx + bw / 2) * W, (cy + bh / 2) * H], axis=-1)
     xyxy[:, [0, 2]] = np.clip(xyxy[:, [0, 2]], 0, W)
@@ -850,7 +896,7 @@ def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 38
       keep = s > threshold
       s, l, qi, xyxy = s[keep], l[keep], qi[keep], xyxy[keep]
     res.append({"scores": s, "labels": l, "boxes": xyxy, "query_indices": qi})
-  return res[0] if B == 1 else res
+  return res[0] if len(res) == 1 else res
 
 __all__ = ["RFDETR", "RFDETRConfig", "NANO_CONFIG", "SMALL_CONFIG", "MEDIUM_CONFIG", "LARGE_CONFIG", "CONFIGS",
            "MODEL_URLS", "bilinear_grid_sample", "position_embedding_sine", "gen_sineembed_for_position", "postprocess"]
