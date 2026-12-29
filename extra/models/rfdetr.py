@@ -280,6 +280,7 @@ class Dinov2SelfAttention:
     B, N, C = x.shape
     if self._optimized:
       y = x.half().dot(self._w, dtype=dtypes.float32) + self._b if self._half else x.linear(self._w, self._b)
+      if self._half: y = y.half()
       q, k, v = y[:, :, :C], y[:, :, C:2 * C], y[:, :, 2 * C:]
     else:
       q, k, v = self.query(x), self.key(x), self.value(x)
@@ -287,8 +288,8 @@ class Dinov2SelfAttention:
     k = k.reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
     v = v.reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
     if self._half:
-      attn = q.half().dot(k.half().transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(self.head_dim)
-      out = attn.softmax(axis=-1).half().dot(v.half(), dtype=dtypes.float32)
+      attn = q.dot(k.transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(self.head_dim)
+      out = attn.softmax(axis=-1).half().dot(v, dtype=dtypes.float32)
     else:
       attn = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
       out = attn.softmax(axis=-1) @ v
@@ -574,8 +575,8 @@ class MultiheadAttention:
       return t.linear(w, b).reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
     if self._optimized:
       if self._half:
-        yqk = q.half().dot(self._wqk, dtype=dtypes.float32) + self._bqk
-        yv = v.half().dot(self._wv, dtype=dtypes.float32) + self._bv
+        yqk = (q.half().dot(self._wqk, dtype=dtypes.float32) + self._bqk).half()
+        yv = (v.half().dot(self._wv, dtype=dtypes.float32) + self._bv).half()
       else:
         yqk, yv = q.linear(self._wqk, self._bqk), v.linear(self._wv, self._bv)
       qp = yqk[:, :, :C].reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
@@ -586,8 +587,8 @@ class MultiheadAttention:
       bq, bk, bv = self.in_proj_bias[:C], self.in_proj_bias[C:2 * C], self.in_proj_bias[2 * C:]
       qp, kp, vp = project(q, wq, bq), project(k, wk, bk), project(v, wv, bv)
     if self._half:
-      attn = qp.half().dot(kp.half().transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(hd)
-      out = attn.softmax(axis=-1).half().dot(vp.half(), dtype=dtypes.float32)
+      attn = qp.dot(kp.transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(hd)
+      out = attn.softmax(axis=-1).half().dot(vp, dtype=dtypes.float32)
     else:
       attn = (qp @ kp.transpose(-2, -1)) / math.sqrt(hd)
       out = attn.softmax(axis=-1) @ vp
@@ -778,6 +779,13 @@ class RFDETR:
     if half:
       from tinygrad.helpers import TC_OPT
       TC_OPT.value = 2  # allow padded swizzles for Tensor Cores (WMMA m16n8k8 on sm_75)
+    # precompute/cache the shape-only tensors before any TinyJit/CUDA graph capture
+    grid = self.cfg.resolution // self.cfg.patch_size
+    _cached_position_embedding(grid, grid, self.cfg.hidden_dim // 2).realize()
+    p_const, all_valid, valid_mask = _cached_proposals(grid, grid)
+    p_const.realize()
+    if valid_mask is not None: valid_mask.realize()
+    _sine_frequencies(self.cfg.hidden_dim // 2).realize()
     def visit(obj, seen:set[int]):
       if id(obj) in seen or isinstance(obj, (Tensor, int, float, str, bool, type(None), DType)): return []
       seen.add(id(obj))
