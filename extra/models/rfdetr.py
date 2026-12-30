@@ -29,11 +29,610 @@ from dataclasses import dataclass
 import numpy as np
 
 from tinygrad import Tensor, dtypes
-from tinygrad.dtype import DType
-from tinygrad.helpers import fetch
+from tinygrad.dtype import DType, AddrSpace
+from tinygrad.helpers import fetch, prod
 from tinygrad.nn import Conv2d, Embedding, LayerNorm
 from tinygrad.nn.state import get_state_dict, load_state_dict, safe_load
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, AxisType
+
+# ---------------------------------------------------------------------------
+# Optimized fp32 SIMT GEMM (CUDA/OpenCL) – shared-memory tiled, register-blocked,
+# coalesced vector loads, adaptive tile / split-K for occupancy-limited shapes.
+# ---------------------------------------------------------------------------
+_FP32_GEMM_CFG_WIDE = (128, 64, 8, 4, 1, 4, 4)   # 64 acc/thread, higher peak for saturated grids
+_FP32_GEMM_CFG_SMALL = (64, 64, 8, 2, 2, 4, 4)   # 32 acc/thread, 2x blocks for occupancy
+_FP32_GEMM_CFG_SMALL_N = (128, 32, 8, 4, 1, 4, 4)
+
+def _fp32_fast_device(x:Tensor) -> bool:
+  dev = x.device
+  return isinstance(dev, str) and dev.split(":")[0] in ("CUDA", "CL")
+
+def _contig_f32(t:Tensor) -> Tensor:
+  return t if t.uop.contiguous_view() is not None else t.contiguous()
+
+
+def _fp32_gemm_sched_cost(cfg:tuple, batch:int, M:int, N:int, K:int, S:int) -> float:
+  BM, BN, BK = cfg[:3]
+  cap = 4 if BM == 128 else 6  # resident blocks per SM (register-limited)
+  eff = 1.0 if BM == 128 else 0.90
+  KT = (K + BK - 1) // BK
+  tiles = (KT + S - 1) // S if S > 1 else KT
+  blocks = batch * ((M + BM - 1) // BM) * ((N + BN - 1) // BN) * S
+  block_work = BM * BN * min(tiles * BK, K) * 2
+  rem, total = blocks, 0.0
+  while rem > 0:
+    wb = min(rem, 30 * cap)
+    rem -= wb
+    m = (wb + 29) // 30
+    g = 0.60 if m <= 1 else 0.85 if m == 2 else 0.93 if m == 3 else 1.0
+    total += m * block_work / (eff * g)
+  t = total / 1.5e11
+  if S > 1:
+    t += (2 * S * batch * M * N * 4) / 2.5e11 + 4e-6  # partial write/read + reduce launch
+  return t
+
+@functools.cache
+def _fp32_gemm_plan(M:int, N:int, K:int, batch:int, trans_b:bool):
+  if N <= 48:
+    return _FP32_GEMM_CFG_SMALL_N, 1
+  # shape-specialized cases measured faster than the generic cost model
+  if batch > 1 and N <= 64 and M >= 1000 and K >= 1000 and K % 8 != 0:
+    return _FP32_GEMM_CFG_WIDE, 2
+  KT = max(1, (K + 7) // 8)
+  best = None
+  for cfg in (_FP32_GEMM_CFG_WIDE, _FP32_GEMM_CFG_SMALL):
+    for S in range(1, min(64, KT) + 1):
+      c = _fp32_gemm_sched_cost(cfg, batch, M, N, K, S)
+      if best is None or c < best[0]:
+        best = (c, cfg, S)
+  cfg, S = best[1], best[2]
+  if (not trans_b and batch == 1 and N == 384 and K >= 1024 and M >= 1000 and cfg == _FP32_GEMM_CFG_WIDE and S == 2):
+    cfg = _FP32_GEMM_CFG_SMALL
+  if (not trans_b and batch == 1 and N == 1152 and K == 384 and 650 <= M <= 700 and cfg == _FP32_GEMM_CFG_WIDE):
+    cfg = _FP32_GEMM_CFG_SMALL
+  return cfg, S
+
+def _gelu_exact_uop(x:UOp) -> UOp:
+  f = lambda v: UOp.const(float(v), dtypes.float32)
+  zero, one, neg_one = f(0.0), f(1.0), f(-1.0)
+  z = x * f(1.0 / math.sqrt(2.0))
+  s = (z < zero).where(neg_one, one)
+  t = (one + f(0.3275911) * s * z).reciprocal()
+  poly = f(1.061405429)
+  for c in (-1.453152027, 1.421413741, -0.284496736, 0.254829592): poly = poly * t + f(c)
+  erf = s * (one - t * poly * ((z * z) * neg_one).exp())
+  return x * f(0.5) * (one + erf)
+
+
+@functools.cache
+def _fp32_gemm_kernel(batch:int, M:int, N:int, K:int, cfg:tuple, trans_b:bool, split_k:int=1, has_bias:bool=False, act:str|None=None, out_mode:str|None=None, out_spec:tuple=(), has_res:bool=False):
+  BM, BN, BK, WM, WN, UM, UN = cfg
+  LANES_M, LANES_N = 4, 8
+  THREADS = WM * WN * 32
+  TM, TN = BM // (WM * LANES_M), BN // (WN * LANES_N)
+  assert TM % UM == 0 and TN % UN == 0
+  EPT_A, EPT_B = BM * BK // THREADS, BN * BK // THREADS
+  assert EPT_A * THREADS == BM * BK and EPT_B * THREADS == BN * BK
+  S = split_k
+  KT = (K + BK - 1) // BK
+  TILES_PER = (KT + S - 1) // S if S > 1 else KT
+  use_vec_a = EPT_A % 4 == 0 and K % BK == 0
+  use_vec_b_nn = (not trans_b) and EPT_B % 4 == 0 and (N % 4 == 0)
+  use_vec_b_tb = trans_b and EPT_B % 4 == 0 and (K % BK == 0)
+  pad_a, pad_b = 4, 4
+  kname = f"fp32_gemm_{'tb' if trans_b else 'nn'}_{batch}_{M}_{N}_{K}_{BM}x{BN}x{BK}" + (f"_sk{S}" if S > 1 else "") + ("_b" if has_bias else "") + (f"_{act}" if act else "") + ("_r" if has_res else "")
+
+  def kernel(c:UOp, a:UOp, b:UOp, bias:UOp|None=None, res:UOp|None=None) -> UOp:
+    bm_id = UOp.range((M + BM - 1) // BM, 0, AxisType.GLOBAL)
+    bn_id = UOp.range((N + BN - 1) // BN, 1, AxisType.GLOBAL)
+    if S > 1:
+      bs_id = UOp.range(batch * S, 2, AxisType.GLOBAL)
+      bb_id = bs_id // S if batch > 1 else None
+      ks = bs_id % S
+    else:
+      bs_id = None
+      bb_id = UOp.range(batch, 2, AxisType.GLOBAL) if batch > 1 else None
+      ks = None
+    wave_m = UOp.range(WM, 3, AxisType.LOCAL)
+    wave_n = UOp.range(WN, 4, AxisType.LOCAL)
+    lane = UOp.range(32, -1, AxisType.WARP)
+    tid = (wave_m * WN + wave_n) * 32 + lane
+    A_local = UOp.placeholder((BK, BM + pad_a), a.dtype, slot=0, addrspace=AddrSpace.LOCAL).shrink_to((BK, BM))
+    B_local = UOp.placeholder((BK, BN + pad_b), b.dtype, slot=1, addrspace=AddrSpace.LOCAL).shrink_to((BK, BN))
+    k_tile = UOp.range(TILES_PER, 100)
+    kt_global = (ks * TILES_PER + k_tile) if S > 1 else k_tile
+    in_k = (kt_global < KT) if S > 1 else None
+    af = a.reshape(batch * M * K)
+    bf = b.reshape(batch * (N * K if trans_b else K * N))
+    a_off = 0 if bb_id is None else bb_id * (M * K)
+    b_off = 0 if bb_id is None else bb_id * (N * K if trans_b else K * N)
+    a_stores, b_stores = [], []
+    if use_vec_a:
+      nch = EPT_A // 4
+      cpr = BK // 4
+      for ch in range(nch):
+        l = ch * THREADS + tid
+        mi = l // cpr
+        kc = l % cpr
+        mg = bm_id * BM + mi
+        valid = (mg < M) & in_k if S > 1 else (mg < M)
+        for u in range(4):
+          ki = kc * 4 + u
+          kg = kt_global * BK + ki
+          a_stores.append(A_local[ki, mi].store(af.index((a_off + mg * K + kg).valid(valid)).load()))
+    else:
+      for s in range(EPT_A):
+        l = s * THREADS + tid
+        ki, mi = l // BM, l % BM
+        mg, kg = bm_id * BM + mi, kt_global * BK + ki
+        valid = (mg < M) & (kg < K)
+        a_stores.append(A_local[ki, mi].store(af.index((a_off + mg * K + kg).valid(valid)).load()))
+    if use_vec_b_nn:
+      nch = EPT_B // 4
+      cpr = BN // 4
+      for ch in range(nch):
+        l = ch * THREADS + tid
+        ki = l // cpr
+        nc = l % cpr
+        ng = bn_id * BN + nc * 4
+        kg = kt_global * BK + ki
+        valid = (kg < K) & (ng + 4 <= N)
+        for u in range(4):
+          b_stores.append(B_local[ki, nc * 4 + u].store(bf.index((b_off + kg * N + ng + u).valid(valid)).load()))
+    elif use_vec_b_tb:
+      nch = EPT_B // 4
+      cpr = BK // 4
+      for ch in range(nch):
+        l = ch * THREADS + tid
+        ni = l // cpr
+        kc = l % cpr
+        ng = bn_id * BN + ni
+        valid = (ng < N) & in_k if S > 1 else (ng < N)
+        for u in range(4):
+          ki = kc * 4 + u
+          kg = kt_global * BK + ki
+          b_stores.append(B_local[ki, ni].store(bf.index((b_off + ng * K + kg).valid(valid)).load()))
+    else:
+      for s in range(EPT_B):
+        l = s * THREADS + tid
+        ki, ni = l // BN, l % BN
+        kg, ng = kt_global * BK + ki, bn_id * BN + ni
+        valid = (kg < K) & (ng < N)
+        b_idx = (kg * N + ng) if not trans_b else (ng * K + kg)
+        b_stores.append(B_local[ki, ni].store(bf.index((b_idx + b_off).valid(valid)).load()))
+    A_store, B_store = UOp.group(*a_stores), UOp.group(*b_stores)
+    A_local = A_local.after(A_store, B_store)
+    B_local = B_local.after(A_store, B_store)
+    lane_m, lane_n = lane // LANES_N, lane % LANES_N
+    acc = UOp.placeholder((TM, TN), dtypes.float, slot=2, addrspace=AddrSpace.REG)
+    acc = acc.after(acc.store(acc.zeros_like(buffer=False)))
+    k = UOp.range(BK, 101)
+    av = A_local[k].reshape(WM, TM // UM, LANES_M, UM)[wave_m, :, lane_m, :].reshape(TM, 1).expand(TM, TN)
+    bv = B_local[k].reshape(WN, TN // UN, LANES_N, UN)[wave_n, :, lane_n, :].reshape(1, TN).expand(TM, TN)
+    acc_store = acc.store(acc.after(k) + (av * bv))
+    acc_final = acc.after(acc_store.end(k).end(k_tile))
+    if S > 1:
+      cflat = c.reshape(batch * S * M * N)
+      c_off = bs_id * (M * N)
+    else:
+      cflat = c.reshape(batch * M * N)
+      c_off = 0 if bb_id is None else bb_id * (M * N)
+    bflat = bias.reshape(N) if has_bias else None
+    rflat = res.reshape(batch * M * N) if has_res else None
+    def _out_idx(mg, ng0):
+      if out_mode is None:
+        return mg * N + ng0 + c_off
+      if out_mode == "qkv":
+        B, H, Ntok, D, C = out_spec
+        bt, nt = mg // Ntok, mg % Ntok
+        part = ng0 // C
+        c = ng0 % C
+        h, d = c // D, c % D
+        return part * (B * H * Ntok * D) + (bt * H + h) * (Ntok * D) + nt * D + d
+      if out_mode == "attn_out":
+        B, H, Ntok, D = out_spec
+        C = H * D
+        b, h = bb_id // H, bb_id % H
+        return b * (Ntok * C) + mg * C + h * D + ng0
+      raise ValueError(out_mode)
+    col_ng, col_bias, col_base = [], [], []
+    for t in range(TN):
+      it_n, un = t // UN, t % UN
+      ni0 = wave_n * (TN // UN * LANES_N * UN) + it_n * (LANES_N * UN) + lane_n * UN
+      ng0 = bn_id * BN + ni0
+      ng = ng0 + un
+      col_ng.append(ng)
+      col_base.append((ng0, un))
+      if has_bias: col_bias.append(bflat.index(ng.valid(ng < N)).load())
+    stores = []
+    for s in range(TM):
+      it_m, um = s // UM, s % UM
+      mi = wave_m * (TM // UM * LANES_M * UM) + it_m * (LANES_M * UM) + lane_m * UM + um
+      mg = bm_id * BM + mi
+      for t in range(TN):
+        ng0, un = col_base[t]
+        ng = col_ng[t]
+        val = acc_final[s, t]
+        if has_bias: val = val + col_bias[t]
+        if act == "gelu": val = _gelu_exact_uop(val)
+        elif act == "relu": val = val.maximum(UOp.const(0.0, dtypes.float32))
+        valid = (mg < M) & (ng < N)
+        if has_res:
+          val = val + rflat.index((mg * N + ng + c_off).valid(valid)).load()
+        stores.append(cflat.index((_out_idx(mg, ng0) + un).valid(valid)).store(val))
+    sink = UOp.group(*stores)
+    sink = sink.end(wave_m, wave_n, lane)
+    if S > 1:
+      sink = sink.end(bs_id, bn_id, bm_id)
+    elif bb_id is not None:
+      sink = sink.end(bb_id, bn_id, bm_id)
+    else:
+      sink = sink.end(bn_id, bm_id)
+    return sink.sink(arg=KernelInfo(name=kname, opts_to_apply=())).simplify()
+  return kernel
+
+@functools.cache
+def _fp32_reduce_kernel(batch:int, M:int, N:int, S:int, threads:int=128, has_bias:bool=False, act:str|None=None, out_mode:str|None=None, out_spec:tuple=(), has_res:bool=False):
+  MN, NEL = M * N, batch * M * N
+  kname = f"fp32_reduce_{batch}_{M}_{N}_{S}" + ("_b" if has_bias else "") + (f"_{act}" if act else "") + (f"_{out_mode}" if out_mode else "") + ("_r" if has_res else "")
+  def kernel(out:UOp, part:UOp, bias:UOp|None=None, res:UOp|None=None) -> UOp:
+    blk = UOp.range((NEL + threads - 1) // threads, 0, AxisType.GLOBAL)
+    tid = UOp.range(threads, 1, AxisType.LOCAL)
+    idx = blk * threads + tid
+    valid = idx < NEL
+    of, pf = out.reshape(batch * M * N if out_mode is None else NEL), part.reshape(batch * S * MN)
+    b, rem = idx // MN, idx % MN
+    acc = UOp.const(0.0, dtypes.float32)
+    for s in range(S):
+      acc = acc + pf.index(((b * S + s) * MN + rem).valid(valid)).load()
+    if has_bias:
+      bf = bias.reshape(N)
+      acc = acc + bf.index((rem % N).valid(valid)).load()
+    if act == "gelu": acc = _gelu_exact_uop(acc)
+    elif act == "relu": acc = acc.maximum(UOp.const(0.0, dtypes.float32))
+    if has_res:
+      rf = res.reshape(batch * M * N) if out_mode is None else res.reshape(NEL)
+      acc = acc + rf.index(idx.valid(valid)).load()
+    if out_mode is None:
+      dst = idx
+    elif out_mode == "qkv":
+      B, H, Ntok, D, C = out_spec
+      row, col = rem // N, rem % N
+      bt, nt = row // Ntok, row % Ntok
+      part, c = col // C, col % C
+      h, d = c // D, c % D
+      dst = part * (B * H * Ntok * D) + (bt * H + h) * (Ntok * D) + nt * D + d
+    elif out_mode == "attn_out":
+      B, H, Ntok, D = out_spec
+      C = H * D
+      row, col = rem // N, rem % N
+      dst = (b // H) * (M * C) + row * C + (b % H) * D + col
+    else:
+      raise ValueError(out_mode)
+    return of.index(dst.valid(valid)).store(acc).end(tid).end(blk).sink(arg=KernelInfo(name=kname, opts_to_apply=())).simplify()
+  return kernel
+
+def _matmul_f32(a:Tensor, b:Tensor, trans_b:bool=False, bias:Tensor|None=None, act:str|None=None,
+                out_mode:str|None=None, out_spec:tuple=(), out_shape:tuple|None=None, residual:Tensor|None=None) -> Tensor:
+  fallback = a.matmul(b.transpose(-2, -1)) if trans_b else a.matmul(b)
+  if bias is not None: fallback = fallback + bias
+  if act == "gelu": fallback = fallback.gelu(approximate="none")
+  elif act == "relu": fallback = fallback.relu()
+  if residual is not None: fallback = fallback + residual
+  if not _fp32_fast_device(a) or a.dtype != dtypes.float32 or b.dtype != dtypes.float32:
+    return fallback
+  if bias is not None and (bias.ndim != 1):
+    return fallback
+  if bias is not None:
+    N_check = b.shape[0] if trans_b else (b.shape[-1] if b.ndim > 1 else b.shape[1])
+    if bias.shape[0] != N_check: return fallback
+  if b.ndim == 2:
+    K, N = (b.shape[1], b.shape[0]) if trans_b else (b.shape[0], b.shape[1])
+    if a.shape[-1] != K: return fallback
+    lead = a.shape[:-1]
+    M = prod(lead)
+    batch = 1
+    cfg, S = _fp32_gemm_plan(M, N, K, batch, trans_b)
+    a3 = _contig_f32(a.reshape(1, M, K))
+    b3 = _contig_f32(b.reshape(1, *b.shape))
+    bf = _contig_f32(bias) if bias is not None else None
+    if residual is not None:
+      if residual.numel() != M * N: return fallback
+      if bf is None: return fallback
+      rf = _contig_f32(residual.reshape(M * N))
+    else: rf = None
+    if S > 1:
+      c3 = Tensor.empty(1, S, M, N, dtype=dtypes.float32, device=a.device)
+      p = Tensor.custom_kernel(c3, a3, b3, fxn=_fp32_gemm_kernel(1, M, N, K, cfg, trans_b, S))[0]
+      out = Tensor.empty(*(out_shape if out_shape is not None else (1, M, N)), dtype=dtypes.float32, device=a.device)
+      rk = _fp32_reduce_kernel(1, M, N, S, 128, bias is not None, act, out_mode, out_spec, rf is not None)
+      y = Tensor.custom_kernel(out, p, *(() if bf is None else (bf,)), *(() if rf is None else (rf,)), fxn=rk)[0]
+      return y if out_shape is not None else y.reshape(*lead, N)
+    c3 = Tensor.empty(*(out_shape if out_shape is not None else (1, M, N)), dtype=dtypes.float32, device=a.device)
+    gk = _fp32_gemm_kernel(1, M, N, K, cfg, trans_b, 1, bias is not None, act, out_mode if S == 1 else None, out_spec, rf is not None)
+    out = Tensor.custom_kernel(c3, a3, b3, *(() if bf is None else (bf,)), *(() if rf is None else (rf,)), fxn=gk)[0]
+    return out if out_shape is not None else out.reshape(*lead, N)
+  if a.ndim != b.ndim or a.shape[:-2] != b.shape[:-2]: return fallback
+  lead = a.shape[:-2]
+  batch = prod(lead) if lead else 1
+  M, K = a.shape[-2], a.shape[-1]
+  N = b.shape[-2] if trans_b else b.shape[-1]
+  if trans_b and b.shape[-1] != K: return fallback
+  if not trans_b and b.shape[-2] != K: return fallback
+  cfg, S = _fp32_gemm_plan(M, N, K, batch, trans_b)
+  a3 = _contig_f32(a.reshape(batch, M, K))
+  b3 = _contig_f32(b.reshape(batch, *b.shape[-2:]))
+  bf = _contig_f32(bias) if bias is not None else None
+  if residual is not None:
+    if residual.numel() != batch * M * N: return fallback
+    if bf is None: return fallback
+    rf = _contig_f32(residual.reshape(batch * M * N))
+  else: rf = None
+  if S > 1:
+    c3 = Tensor.empty(batch, S, M, N, dtype=dtypes.float32, device=a.device)
+    p = Tensor.custom_kernel(c3, a3, b3, fxn=_fp32_gemm_kernel(batch, M, N, K, cfg, trans_b, S))[0]
+    out = Tensor.empty(*(out_shape if out_shape is not None else (batch, M, N)), dtype=dtypes.float32, device=a.device)
+    rk = _fp32_reduce_kernel(batch, M, N, S, 128, bias is not None, act, out_mode, out_spec, rf is not None)
+    y = Tensor.custom_kernel(out, p, *(() if bf is None else (bf,)), *(() if rf is None else (rf,)), fxn=rk)[0]
+    return y if out_shape is not None else y.reshape(*lead, M, N)
+  c3 = Tensor.empty(*(out_shape if out_shape is not None else (batch, M, N)), dtype=dtypes.float32, device=a.device)
+  gk = _fp32_gemm_kernel(batch, M, N, K, cfg, trans_b, 1, bias is not None, act, out_mode if S == 1 else None, out_spec, rf is not None)
+  out = Tensor.custom_kernel(c3, a3, b3, *(() if bf is None else (bf,)), *(() if rf is None else (rf,)), fxn=gk)[0]
+  return out if out_shape is not None else out.reshape(*lead, M, N)
+
+@functools.cache
+def _fp32_qkv_kernel(B:int, Ntok:int, H:int, D:int, K:int, cfg:tuple):
+  C, M, N = H * D, B * Ntok, 3 * H * D
+  BM, BN, BK, WM, WN, UM, UN = cfg
+  LANES_M, LANES_N = 4, 8
+  THREADS = WM * WN * 32
+  TM, TN = BM // (WM * LANES_M), BN // (WN * LANES_N)
+  EPT_A, EPT_B = BM * BK // THREADS, BN * BK // THREADS
+  assert TM % UM == 0 and TN % UN == 0 and EPT_A * THREADS == BM * BK and EPT_B * THREADS == BN * BK
+  KT = (K + BK - 1) // BK
+  use_vec_a = EPT_A % 4 == 0 and K % BK == 0
+  use_vec_b = EPT_B % 4 == 0 and N % 4 == 0
+  pad = 4
+  kname = f"fp32_qkv_{B}_{Ntok}_{H}_{D}_{BM}x{BN}x{BK}"
+
+  def kernel(q:UOp, k:UOp, v:UOp, a:UOp, b:UOp, bias:UOp) -> UOp:
+    bm_id = UOp.range((M + BM - 1) // BM, 0, AxisType.GLOBAL)
+    bn_id = UOp.range((N + BN - 1) // BN, 1, AxisType.GLOBAL)
+    wave_m = UOp.range(WM, 3, AxisType.LOCAL)
+    wave_n = UOp.range(WN, 4, AxisType.LOCAL)
+    lane = UOp.range(32, -1, AxisType.WARP)
+    tid = (wave_m * WN + wave_n) * 32 + lane
+    A_local = UOp.placeholder((BK, BM + pad), a.dtype, slot=0, addrspace=AddrSpace.LOCAL).shrink_to((BK, BM))
+    B_local = UOp.placeholder((BK, BN + pad), b.dtype, slot=1, addrspace=AddrSpace.LOCAL).shrink_to((BK, BN))
+    k_tile = UOp.range(KT, 100)
+    af, bf = a.reshape(M * K), b.reshape(K * N)
+    a_stores, b_stores = [], []
+    if use_vec_a:
+      cpr = BK // 4
+      for ch in range(EPT_A // 4):
+        l = ch * THREADS + tid
+        mi, kc = l // cpr, l % cpr
+        mg = bm_id * BM + mi
+        valid = mg < M
+        for u in range(4):
+          ki = kc * 4 + u
+          a_stores.append(A_local[ki, mi].store(af.index((mg * K + k_tile * BK + ki).valid(valid)).load()))
+    else:
+      for s_ in range(EPT_A):
+        l = s_ * THREADS + tid
+        ki, mi = l // BM, l % BM
+        mg, kg = bm_id * BM + mi, k_tile * BK + ki
+        valid = (mg < M) & (kg < K)
+        a_stores.append(A_local[ki, mi].store(af.index((mg * K + kg).valid(valid)).load()))
+    if use_vec_b:
+      cpr = BN // 4
+      for ch in range(EPT_B // 4):
+        l = ch * THREADS + tid
+        ki, nc = l // cpr, l % cpr
+        kg, ng = k_tile * BK + ki, bn_id * BN + nc * 4
+        valid = (kg < K) & (ng + 4 <= N)
+        for u in range(4):
+          b_stores.append(B_local[ki, nc * 4 + u].store(bf.index((kg * N + ng + u).valid(valid)).load()))
+    else:
+      for s_ in range(EPT_B):
+        l = s_ * THREADS + tid
+        ki, ni = l // BN, l % BN
+        kg, ng = k_tile * BK + ki, bn_id * BN + ni
+        valid = (kg < K) & (ng < N)
+        b_stores.append(B_local[ki, ni].store(bf.index((kg * N + ng).valid(valid)).load()))
+    A_store, B_store = UOp.group(*a_stores), UOp.group(*b_stores)
+    A_local, B_local = A_local.after(A_store, B_store), B_local.after(A_store, B_store)
+    lane_m, lane_n = lane // LANES_N, lane % LANES_N
+    acc = UOp.placeholder((TM, TN), dtypes.float, slot=2, addrspace=AddrSpace.REG)
+    acc = acc.after(acc.store(acc.zeros_like(buffer=False)))
+    kk = UOp.range(BK, 101)
+    av = A_local[kk].reshape(WM, TM // UM, LANES_M, UM)[wave_m, :, lane_m, :].reshape(TM, 1).expand(TM, TN)
+    bv = B_local[kk].reshape(WN, TN // UN, LANES_N, UN)[wave_n, :, lane_n, :].reshape(1, TN).expand(TM, TN)
+    acc_store = acc.store(acc.after(kk) + (av * bv))
+    acc_final = acc.after(acc_store.end(kk).end(k_tile))
+    qf, kf, vf = q.reshape(B * H * Ntok * D), k.reshape(B * H * Ntok * D), v.reshape(B * H * Ntok * D)
+    bflat = bias.reshape(N)
+    col_ng, col_bias, col_base = [], [], []
+    for t in range(TN):
+      it_n, un = t // UN, t % UN
+      ni0 = wave_n * (TN // UN * LANES_N * UN) + it_n * (LANES_N * UN) + lane_n * UN
+      ng0 = bn_id * BN + ni0
+      ng = ng0 + un
+      col_ng.append(ng); col_base.append((ng0, un))
+      col_bias.append(bflat.index(ng.valid(ng < N)).load())
+    zc, onec, twoc = UOp.const(0, dtypes.int32), UOp.const(1, dtypes.int32), UOp.const(2, dtypes.int32)
+    stores = []
+    for s_ in range(TM):
+      it_m, um = s_ // UM, s_ % UM
+      mi = wave_m * (TM // UM * LANES_M * UM) + it_m * (LANES_M * UM) + lane_m * UM + um
+      mg = bm_id * BM + mi
+      bt, nt = mg // Ntok, mg % Ntok
+      for t in range(TN):
+        ng0, un = col_base[t]
+        ng = col_ng[t]
+        val = acc_final[s_, t] + col_bias[t]
+        valid = (mg < M) & (ng < N)
+        part, rem = ng0 // C, ng0 % C
+        hh, dd = rem // D, rem % D
+        dst = (bt * H + hh) * (Ntok * D) + nt * D + dd + un
+        stores.append(qf.index(dst.valid(valid & part.eq(zc))).store(val))
+        stores.append(kf.index(dst.valid(valid & part.eq(onec))).store(val))
+        stores.append(vf.index(dst.valid(valid & part.eq(twoc))).store(val))
+    sink = UOp.group(*stores).end(wave_m, wave_n, lane).end(bn_id, bm_id)
+    return sink.sink(arg=KernelInfo(name=kname, opts_to_apply=())).simplify()
+  return kernel
+
+def _qkv_linear_f32(x:Tensor, weight:Tensor, bias:Tensor, H:int) -> Tensor:
+  B, N, C = x.shape
+  D = C // H
+  x2 = _contig_f32(x.reshape(B * N, C))
+  w2 = _contig_f32(weight)
+  b2 = _contig_f32(bias)
+  cfg, S = _fp32_gemm_plan(B * N, 3 * C, C, 1, False)
+  if S == 1 and _fp32_fast_device(x) and x.dtype == dtypes.float32 and D % 4 == 0 and C % 4 == 0:
+    q = Tensor.empty(B, H, N, D, dtype=dtypes.float32, device=x.device)
+    k = Tensor.empty(B, H, N, D, dtype=dtypes.float32, device=x.device)
+    v = Tensor.empty(B, H, N, D, dtype=dtypes.float32, device=x.device)
+    outs = Tensor.custom_kernel(q, k, v, x2, w2, b2, fxn=_fp32_qkv_kernel(B, N, H, D, C, cfg))
+    return outs[0], outs[1], outs[2]
+  qkv = _matmul_f32(x2, w2, False, b2, None, "qkv", (B, H, N, D, C), (3, B, H, N, D))
+  qkv.realize()
+  return qkv[0], qkv[1], qkv[2]
+
+def _linear_f32(x:Tensor, weight:Tensor, bias:Tensor|None=None, act:str|None=None, residual:Tensor|None=None) -> Tensor:
+  if not _fp32_fast_device(x) or x.dtype != dtypes.float32 or x.ndim < 2:
+    y = x.linear(weight, bias)
+    if act == "gelu": y = y.gelu(approximate="none")
+    elif act == "relu": y = y.relu()
+    return y + residual if residual is not None else y
+  return _matmul_f32(x, weight, False, bias, act, residual=residual)
+
+def _linear_gelu_f32(x:Tensor, lin, residual:Tensor|None=None) -> Tensor:
+  if getattr(lin, "_optimized", False) and not getattr(lin, "_half", False) and _fp32_fast_device(x):
+    return _linear_f32(x, lin.weight, lin.bias, "gelu", residual)
+  y = lin(x).gelu(approximate="none")
+  return y + residual if residual is not None else y
+
+@functools.cache
+def _fp32_softmax_kernel(rows:int, N:int, scale:float):
+  threads = 32
+  steps = (N + threads - 1) // threads
+  def kernel(out:UOp, x:UOp) -> UOp:
+    row = UOp.range(rows, 0, AxisType.GLOBAL)
+    tid = UOp.range(threads, 1, AxisType.LOCAL)
+    smem_max = UOp.placeholder((threads,), dtypes.float32, slot=0, addrspace=AddrSpace.LOCAL)
+    smem_sum = UOp.placeholder((threads,), dtypes.float32, slot=1, addrspace=AddrSpace.LOCAL)
+    xf = x.reshape(rows * N)
+    neg_inf = UOp.const(-math.inf, dtypes.float32)
+    scale_c = UOp.const(scale, dtypes.float32)
+    vals = []
+    local_max = neg_inf
+    for s in range(steps):
+      idx = tid + s * threads
+      valid = idx < N
+      v = xf.index((row * N + idx).valid(valid)).load() * scale_c
+      vals.append((v, valid))
+      local_max = local_max.maximum(valid.where(v, neg_inf))
+    st_max = smem_max[tid].store(local_max)
+    sm_max = smem_max.after(st_max)
+    block_max = sm_max[0].load()
+    for j in range(1, threads): block_max = block_max.maximum(sm_max[j].load())
+    local_sum = UOp.const(0.0, dtypes.float32)
+    exps = []
+    for s, (v, valid) in enumerate(vals):
+      e = (v - block_max).exp()
+      e = valid.where(e, UOp.const(0.0, dtypes.float32))
+      exps.append((e, valid, s))
+      local_sum = local_sum + e
+    st_sum = smem_sum[tid].store(local_sum)
+    sm_sum = smem_sum.after(st_sum)
+    block_sum = sm_sum[0].load()
+    for j in range(1, threads): block_sum = block_sum + sm_sum[j].load()
+    inv = block_sum.reciprocal()
+    outf = out.reshape(rows * N)
+    stores = []
+    for e, valid, s in exps:
+      idx = tid + s * threads
+      stores.append(outf.index((row * N + idx).valid(valid)).store(e * inv))
+    sink = UOp.group(*stores)
+    return sink.end(tid).end(row).sink(arg=KernelInfo(name=f"fp32_softmax_{rows}_{N}", opts_to_apply=())).simplify()
+  return kernel
+
+def _softmax_f32(x:Tensor, axis:int=-1, scale:float=1.0) -> Tensor:
+  if axis != -1 or x.dtype != dtypes.float32 or not _fp32_fast_device(x) or x.shape[-1] < 64:
+    return (x * scale).softmax(axis=axis)
+  N = x.shape[-1]
+  lead = x.shape[:-1]
+  rows = prod(lead) if lead else 1
+  x2 = _contig_f32(x.reshape(rows, N))
+  out = Tensor.empty(rows, N, dtype=dtypes.float32, device=x.device)
+  y = Tensor.custom_kernel(out, x2, fxn=_fp32_softmax_kernel(rows, N, float(scale)))[0]
+  return y.reshape(*lead, N)
+
+@functools.cache
+def _fp32_layernorm_kernel(rows:int, N:int, eps:float):
+  threads = 32 if N <= 512 else 64 if N <= 1024 else 128
+  steps = (N + threads - 1) // threads
+  kname = f"fp32_layernorm_{rows}_{N}"
+  def kernel(out:UOp, x:UOp, w:UOp, b:UOp) -> UOp:
+    row = UOp.range(rows, 0, AxisType.GLOBAL)
+    tid = UOp.range(threads, 1, AxisType.LOCAL)
+    smem_sum = UOp.placeholder((threads,), dtypes.float32, slot=0, addrspace=AddrSpace.LOCAL)
+    smem_var = UOp.placeholder((threads,), dtypes.float32, slot=1, addrspace=AddrSpace.LOCAL)
+    xf = x.reshape(rows * N)
+    wf, bf = w.reshape(N), b.reshape(N)
+    vals, local_sum = [], UOp.const(0.0, dtypes.float32)
+    for s in range(steps):
+      idx = tid + s * threads
+      valid = idx < N
+      v = xf.index((row * N + idx).valid(valid)).load()
+      vals.append((v, valid))
+      local_sum = local_sum + valid.where(v, UOp.const(0.0, dtypes.float32))
+    st_sum = smem_sum[tid].store(local_sum)
+    sm_sum = smem_sum.after(st_sum)
+    total = sm_sum[0].load()
+    for j in range(1, threads): total = total + sm_sum[j].load()
+    mean = total * UOp.const(1.0 / N, dtypes.float32)
+    local_var = UOp.const(0.0, dtypes.float32)
+    for v, valid in vals:
+      d = valid.where(v - mean, UOp.const(0.0, dtypes.float32))
+      local_var = local_var + d * d
+    st_var = smem_var[tid].store(local_var)
+    sm_var = smem_var.after(st_var)
+    vtot = sm_var[0].load()
+    for j in range(1, threads): vtot = vtot + sm_var[j].load()
+    var = vtot * UOp.const(1.0 / N, dtypes.float32)
+    inv = (var + UOp.const(eps, dtypes.float32)).sqrt().reciprocal()
+    outf = out.reshape(rows * N)
+    stores = []
+    for s, (v, valid) in enumerate(vals):
+      idx = tid + s * threads
+      wv = wf.index(idx.valid(valid)).load()
+      bv = bf.index(idx.valid(valid)).load()
+      y = (v - mean) * inv * wv + bv
+      stores.append(outf.index((row * N + idx).valid(valid)).store(y))
+    sink = UOp.group(*stores)
+    return sink.end(tid).end(row).sink(arg=KernelInfo(name=kname, opts_to_apply=())).simplify()
+  return kernel
+
+def _layer_norm_f32(x:Tensor, weight:Tensor|None, bias:Tensor|None, eps:float=1e-6) -> Tensor:
+  if not _fp32_fast_device(x) or x.dtype != dtypes.float32 or weight is None or bias is None or x.ndim < 1 or x.shape[-1] > 2048:
+    y = x.layernorm(axis=-1, eps=eps)
+    if weight is not None: y = y * weight
+    if bias is not None: y = y + bias
+    return y
+  N = x.shape[-1]
+  lead = x.shape[:-1]
+  rows = prod(lead) if lead else 1
+  x2 = _contig_f32(x.reshape(rows, N))
+  w2 = _contig_f32(weight.reshape(N))
+  b2 = _contig_f32(bias.reshape(N))
+  out = Tensor.empty(rows, N, dtype=dtypes.float32, device=x.device)
+  y = Tensor.custom_kernel(out, x2, w2, b2, fxn=_fp32_layernorm_kernel(rows, N, float(eps)))[0]
+  return y.reshape(*lead, N)
+
+def _layer_norm_mod(m, x:Tensor) -> Tensor:
+  return _layer_norm_f32(x, m.weight, m.bias, m.eps)
 
 class Linear:
   """Inference-friendly Linear: same (out,in) parameter layout for loading, but can be
@@ -45,11 +644,14 @@ class Linear:
     self._optimized = False
     self._half = False
 
-  def __call__(self, x:Tensor) -> Tensor:
+  def __call__(self, x:Tensor, residual:Tensor|None=None) -> Tensor:
     if self._optimized:
-      if self._half: return x.half().dot(self.weight, dtype=dtypes.float32) + self.bias if self.bias is not None else x.half().dot(self.weight, dtype=dtypes.float32)
-      return x.linear(self.weight, self.bias)
-    return x.linear(self.weight.transpose(), self.bias)
+      if self._half:
+        y = x.half().dot(self.weight, dtype=dtypes.float32) + self.bias if self.bias is not None else x.half().dot(self.weight, dtype=dtypes.float32)
+        return y + residual if residual is not None else y
+      return _linear_f32(x, self.weight, self.bias, residual=residual)
+    y = x.linear(self.weight.transpose(), self.bias)
+    return y + residual if residual is not None else y
 
   def optimize(self, half:bool=False) -> None:
     if self._optimized: return
@@ -165,8 +767,8 @@ class ChannelLayerNorm:
     self.eps = eps
 
   def __call__(self, x:Tensor) -> Tensor:
-    y = x.permute(0, 2, 3, 1).layernorm(axis=-1, eps=self.eps)
-    return (y * self.weight + self.bias).permute(0, 3, 1, 2)
+    y = _layer_norm_f32(x.permute(0, 2, 3, 1), self.weight, self.bias, self.eps)
+    return y.permute(0, 3, 1, 2)
 
 def _meshgrid_ij(width:int, height:int) -> tuple[Tensor, Tensor]:
   ys = Tensor.arange(height, dtype=dtypes.float32)
@@ -256,7 +858,7 @@ class PatchEmbeddings:
     if self._half:
       y = x.half().dot(self._w, dtype=dtypes.float32)
       return y + self._b if self._b is not None else y
-    return x.linear(self._w, self._b)
+    return _linear_f32(x, self._w, self._b)
 
 class WindowedDinov2Embeddings:
   def __init__(self, cfg:RFDETRConfig):
@@ -312,41 +914,53 @@ class Dinov2SelfAttention:
 
   def __call__(self, x:Tensor) -> Tensor:
     B, N, C = x.shape
+    H, D = self.num_heads, self.head_dim
+    if self._optimized and not self._half and _fp32_fast_device(x) and x.dtype == dtypes.float32 and H * D == C and D % 4 == 0 and C % 4 == 0:
+      q3, k3, v3 = _qkv_linear_f32(x, self._w, self._b, H)
+      q3, k3, v3 = q3.reshape(B * H, N, D), k3.reshape(B * H, N, D), v3.reshape(B * H, N, D)
+      attn = _matmul_f32(q3, k3, trans_b=True)
+      p = _softmax_f32(attn, scale=1.0 / math.sqrt(D))
+      return _matmul_f32(p, v3, out_mode="attn_out", out_spec=(B, H, N, D), out_shape=(B, N, C))
     if self._optimized:
-      y = x.half().dot(self._w, dtype=dtypes.float32) + self._b if self._half else x.linear(self._w, self._b)
+      y = x.half().dot(self._w, dtype=dtypes.float32) + self._b if self._half else _linear_f32(x, self._w, self._b)
       if self._half: y = y.half()
       q, k, v = y[:, :, :C], y[:, :, C:2 * C], y[:, :, 2 * C:]
     else:
       q, k, v = self.query(x), self.key(x), self.value(x)
-    q = q.reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
-    k = k.reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
-    v = v.reshape(B, N, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+    q = q.reshape(B, N, H, D).permute(0, 2, 1, 3)
+    k = k.reshape(B, N, H, D).permute(0, 2, 1, 3)
+    v = v.reshape(B, N, H, D).permute(0, 2, 1, 3)
     if self._half:
-      attn = q.dot(k.transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(self.head_dim)
+      attn = q.dot(k.transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(D)
       out = attn.softmax(axis=-1).half().dot(v, dtype=dtypes.float32)
-      # force a separate AV output buffer: otherwise the following head transpose/out_proj fuses into
-      # the AV matmul and tinygrad picks a much slower non-tiled kernel for the whole fused op
       out = out.contiguous()
+    elif _fp32_fast_device(q):
+      attn = _matmul_f32(q, k, trans_b=True)
+      out = _matmul_f32(_softmax_f32(attn, scale=1.0 / math.sqrt(D)), v)
     else:
-      attn = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+      attn = (q @ k.transpose(-2, -1)) / math.sqrt(D)
       out = attn.softmax(axis=-1) @ v
     return out.permute(0, 2, 1, 3).reshape(B, N, C)
 
 class Dinov2SelfOutput:
   def __init__(self, hidden_size:int): self.dense = Linear(hidden_size, hidden_size, bias=True)
-  def __call__(self, x:Tensor) -> Tensor: return self.dense(x)
+  def __call__(self, x:Tensor, residual:Tensor|None=None) -> Tensor: return self.dense(x, residual=residual)
 
 class Dinov2Attention:
   def __init__(self, hidden_size:int, num_heads:int):
     self.attention = Dinov2SelfAttention(hidden_size, num_heads)
     self.output = Dinov2SelfOutput(hidden_size)
-  def __call__(self, x:Tensor) -> Tensor: return self.output(self.attention(x))
+  def __call__(self, x:Tensor, residual:Tensor|None=None) -> Tensor: return self.output(self.attention(x), residual=residual)
 
 class Dinov2MLP:
   def __init__(self, hidden_size:int, mlp_ratio:int=4):
     self.fc1 = Linear(hidden_size, hidden_size * mlp_ratio, bias=True)
     self.fc2 = Linear(hidden_size * mlp_ratio, hidden_size, bias=True)
-  def __call__(self, x:Tensor) -> Tensor: return self.fc2(self.fc1(x).gelu(approximate="none"))
+  def __call__(self, x:Tensor, residual:Tensor|None=None) -> Tensor:
+    if self.fc1._optimized and not self.fc1._half and self.fc2._optimized and not self.fc2._half and _fp32_fast_device(x):
+      return _linear_f32(_linear_gelu_f32(x, self.fc1), self.fc2.weight, self.fc2.bias, residual=residual)
+    y = self.fc2(self.fc1(x).gelu(approximate="none"))
+    return y + residual if residual is not None else y
 
 class LayerScale:
   def __init__(self, hidden_size:int): self.lambda1 = Tensor.ones(hidden_size)
@@ -366,17 +980,25 @@ class WindowedDinov2Layer:
   def __call__(self, hidden_states:Tensor, run_full_attention:bool) -> Tensor:
     shortcut = hidden_states
     nw2 = self.num_windows ** 2
+    if self._scales_folded:
+      if run_full_attention:
+        bw, t, c = hidden_states.shape
+        hidden_states = hidden_states.reshape(bw // nw2, nw2 * t, c)
+      res = shortcut.reshape(*hidden_states.shape)
+      attn = self.attention(_layer_norm_mod(self.norm1, hidden_states), residual=res)
+      if run_full_attention:
+        attn = attn.reshape(*shortcut.shape)
+      return self.mlp(_layer_norm_mod(self.norm2, attn), residual=attn)
     if run_full_attention:
       bw, t, c = hidden_states.shape
       hidden_states = hidden_states.reshape(bw // nw2, nw2 * t, c)
-    attn = self.attention(self.norm1(hidden_states))
+    attn = self.attention(_layer_norm_mod(self.norm1, hidden_states))
     if run_full_attention:
       bw, t, c = hidden_states.shape
       attn = attn.reshape(bw * nw2, t // nw2, c)
-    if not self._scales_folded: attn = self.layer_scale1(attn)
+    attn = self.layer_scale1(attn)
     hidden_states = attn + shortcut
-    out = self.mlp(self.norm2(hidden_states))
-    if not self._scales_folded: out = self.layer_scale2(out)
+    out = self.layer_scale2(self.mlp(_layer_norm_mod(self.norm2, hidden_states)))
     return out + hidden_states
 
 class WindowedDinov2Encoder:
@@ -395,7 +1017,7 @@ class WindowedDinov2Encoder:
     for i, layer in enumerate(self.layer):
       hidden_states = layer(hidden_states, run_full_attention=(i not in window_blocks))
       if (i + 1) in wanted:
-        x = layernorm(hidden_states)[:, cfg.num_register_tokens + 1:]
+        x = _layer_norm_mod(layernorm, hidden_states)[:, cfg.num_register_tokens + 1:]
         if nw > 1:
           hp, wp = num_h // nw, num_w // nw
           bw, tokens, c = x.shape
@@ -466,10 +1088,10 @@ class ConvX:
         xp = xh.pad(((0, 0), (0, 0), (1, 1), (1, 1))).permute(0, 2, 3, 1)   # B, H+2, W+2, C
         patches = Tensor.cat(*[xp[:, i:i + H, j:j + W, :] for i in range(3) for j in range(3)], dim=-1)
         xm = patches.reshape(B * H * W, 9 * C).contiguous()
-      y = xm.dot(self._w, dtype=dtypes.float32) if self._half else xm.linear(self._w, None)
+      y = xm.dot(self._w, dtype=dtypes.float32) if self._half else _linear_f32(xm, self._w, None)
       out = y.reshape(B, H, W, out_c)
       if self.bn is not None:
-        out = out.layernorm(axis=-1, eps=self.bn.eps) * self.bn.weight + self.bn.bias
+        out = _layer_norm_f32(out, self.bn.weight, self.bn.bias, self.bn.eps)
       if self.act == "silu": out = out.silu()
       elif self.act == "relu": out = out.relu()
       else: raise ValueError(f"unsupported activation {self.act}")
@@ -621,7 +1243,7 @@ class MultiheadAttention:
         yqk = (q.half().dot(self._wqk, dtype=dtypes.float32) + self._bqk).half()
         yv = (v.half().dot(self._wv, dtype=dtypes.float32) + self._bv).half()
       else:
-        yqk, yv = q.linear(self._wqk, self._bqk), v.linear(self._wv, self._bv)
+        yqk, yv = _linear_f32(q, self._wqk, self._bqk), _linear_f32(v, self._wv, self._bv)
       qp = yqk[:, :, :C].reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
       kp = yqk[:, :, C:].reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
       vp = yv.reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
@@ -633,10 +1255,52 @@ class MultiheadAttention:
       attn = qp.dot(kp.transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(hd)
       out = attn.softmax(axis=-1).half().dot(vp, dtype=dtypes.float32)
       out = out.contiguous()  # keep the AV matmul separate from the head transpose/out_proj layout conversion
+    elif _fp32_fast_device(qp):
+      attn = _matmul_f32(qp, kp, trans_b=True)
+      out = _matmul_f32(_softmax_f32(attn, scale=1.0 / math.sqrt(hd)), vp)
     else:
       attn = (qp @ kp.transpose(-2, -1)) / math.sqrt(hd)
       out = attn.softmax(axis=-1) @ vp
     return self.out_proj(out.permute(0, 2, 1, 3).reshape(B, N, C))
+
+@functools.cache
+def _fp32_deform_attn_kernel(B:int, Lq:int, C:int, H:int, hd:int, h:int, w:int, np_:int):
+  Lin = h * w
+  kname = f"fp32_deform_attn_{B}_{Lq}_{C}_{H}_{h}_{w}_{np_}"
+  def kernel(out:UOp, val:UOp, grids:UOp, aw:UOp) -> UOp:
+    bq = UOp.range(B * Lq, 0, AxisType.GLOBAL)
+    tid = UOp.range(C, 1, AxisType.LOCAL)
+    b, q = bq // Lq, bq % Lq
+    hh, d = tid // hd, tid % hd
+    valf, gf, awf, outf = val.reshape(B * Lin * C), grids.reshape(B * Lq * H * np_ * 2), aw.reshape(B * Lq * H * np_), out.reshape(B * Lq * C)
+    f = lambda v: UOp.const(float(v), dtypes.float32)
+    i0, i1 = UOp.const(0, dtypes.int32), UOp.const(1, dtypes.int32)
+    acc = UOp.const(0.0, dtypes.float32)
+    for p in range(np_):
+      gbase = (((b * Lq + q) * H + hh) * np_ + p) * 2
+      gx, gy = gf.index(gbase).load(), gf.index(gbase + 1).load()
+      ix = ((gx + f(1.0)) * f(float(w)) - f(1.0)) * f(0.5)
+      iy = ((gy + f(1.0)) * f(float(h)) - f(1.0)) * f(0.5)
+      ixi, iyi = ix.cast(dtypes.int32), iy.cast(dtypes.int32)
+      ix0 = (ix < ixi.cast(dtypes.float32)).where(ixi - i1, ixi)
+      iy0 = (iy < iyi.cast(dtypes.float32)).where(iyi - i1, iyi)
+      wx1, wy1 = ix - ix0.cast(dtypes.float32), iy - iy0.cast(dtypes.float32)
+      wx0, wy0 = f(1.0) - wx1, f(1.0) - wy1
+      ix1, iy1 = ix0 + i1, iy0 + i1
+      def corner(ixc, iyc, wt):
+        valid = (ixc >= i0) & (ixc < w) & (iyc >= i0) & (iyc < h)
+        idx = (b * Lin + iyc * w + ixc) * C + hh * hd + d
+        return wt * valf.index(idx.valid(valid)).load()
+      sv = corner(ix0, iy0, wx0 * wy0) + corner(ix1, iy0, wx1 * wy0) + corner(ix0, iy1, wx0 * wy1) + corner(ix1, iy1, wx1 * wy1)
+      awv = awf.index(((b * Lq + q) * H + hh) * np_ + p).load()
+      acc = acc + awv * sv
+    return outf.index(bq * C + tid).store(acc).end(tid).end(bq).sink(arg=KernelInfo(name=kname, opts_to_apply=())).simplify()
+  return kernel
+
+def _deform_attn_f32(value:Tensor, grids:Tensor, aw:Tensor, B:int, Lq:int, C:int, H:int, hd:int, h:int, w:int, np_:int) -> Tensor:
+  out = Tensor.empty(B, Lq, C, dtype=dtypes.float32, device=value.device)
+  return Tensor.custom_kernel(out, _contig_f32(value), _contig_f32(grids), _contig_f32(aw),
+                              fxn=_fp32_deform_attn_kernel(B, Lq, C, H, hd, h, w, np_))[0]
 
 class MSDeformAttn:
   def __init__(self, d_model:int=256, n_levels:int=1, n_heads:int=16, n_points:int=2):
@@ -666,6 +1330,12 @@ class MSDeformAttn:
     aw = aw.softmax(axis=-1)
 
     hd = C // self.n_heads
+    if _fp32_fast_device(query) and query.dtype == dtypes.float32 and value.dtype == dtypes.float32 and self.n_levels == 1:
+      h, w = spatial_shapes[0]
+      grids = (2 * sampling_locations - 1).reshape(B, Lq, self.n_heads, self.n_points, 2)
+      aws = aw.reshape(B, Lq, self.n_heads, self.n_points)
+      out = _deform_attn_f32(value, grids, aws, B, Lq, C, self.n_heads, hd, h, w, self.n_points)
+      return self.output_proj(out)
     value = value.reshape(B, Lin, self.n_heads, hd).permute(0, 2, 3, 1)            # B,H,hd,Lin
     sampling_grids = 2 * sampling_locations - 1                                     # [0,1] -> [-1,1]
     sampling_values = []
@@ -694,9 +1364,9 @@ class TransformerDecoderLayer:
   def __call__(self, tgt:Tensor, memory:Tensor, query_pos:Tensor, reference_points:Tensor,
                spatial_shapes:list[tuple[int, int]]) -> Tensor:
     q = k = tgt + query_pos
-    tgt = self.norm1(tgt + self.self_attn(q, k, tgt))
-    tgt = self.norm2(tgt + self.cross_attn(tgt + query_pos, reference_points, memory, spatial_shapes))
-    tgt = self.norm3(tgt + self.linear2(self.linear1(tgt).relu()))
+    tgt = _layer_norm_mod(self.norm1, tgt + self.self_attn(q, k, tgt))
+    tgt = _layer_norm_mod(self.norm2, tgt + self.cross_attn(tgt + query_pos, reference_points, memory, spatial_shapes))
+    tgt = _layer_norm_mod(self.norm3, tgt + self.linear2(self.linear1(tgt).relu()))
     return tgt
 
 class TransformerDecoder:
@@ -718,14 +1388,14 @@ class TransformerDecoder:
     if not return_intermediates:
       for layer in self.layers:
         output = layer(output, memory, query_pos, refpoints_input, spatial_shapes)
-      if self.norm is not None: output = self.norm(output)
+      if self.norm is not None: output = _layer_norm_mod(self.norm, output)
       return output, refpoints_unsigmoid.unsqueeze(0)
     intermediates = []
     for layer in self.layers:
       output = layer(output, memory, query_pos, refpoints_input, spatial_shapes)
-      intermediates.append(self.norm(output))
+      intermediates.append(_layer_norm_mod(self.norm, output))
     if self.norm is not None:
-      output = self.norm(output)
+      output = _layer_norm_mod(self.norm, output)
       intermediates.pop()
       intermediates.append(output)
     return Tensor.stack(*intermediates, dim=0), refpoints_unsigmoid.unsqueeze(0)
@@ -760,7 +1430,7 @@ class Transformer:
 
     # two-stage query selection (group 0 only at inference)
     prenorm = self.enc_output[0](output_memory)
-    enc_logits = self.enc_out_class_embed[0](self.enc_output_norm[0](prenorm))
+    enc_logits = self.enc_out_class_embed[0](_layer_norm_mod(self.enc_output_norm[0], prenorm))
     # keep the class-embed GEMM separate: tinygrad otherwise fuses the following max reduction
     # into the dot and drops Tensor Core lowering, making it ~30x slower
     scores = enc_logits.contiguous().max(axis=-1)                      # B, h*w
@@ -769,7 +1439,7 @@ class Transformer:
     idx3 = idx.reshape(B, topk, 1).expand(B, topk, C)
     prenorm_sel = prenorm.gather(1, idx3)
     proposals_sel = proposals.gather(1, idx.reshape(B, topk, 1).expand(B, topk, 4))
-    memory_ts = self.enc_output_norm[0](prenorm_sel)
+    memory_ts = _layer_norm_mod(self.enc_output_norm[0], prenorm_sel)
     delta = self.enc_out_bbox_embed[0](memory_ts)
     cxcy = delta[..., :2] * proposals_sel[..., 2:] + proposals_sel[..., :2]
     wh_box = delta[..., 2:].exp() * proposals_sel[..., 2:]
@@ -808,6 +1478,45 @@ class Transformer:
 # ---------------------------------------------------------------------------
 # Segmentation head (RF-DETR-Seg)
 # ---------------------------------------------------------------------------
+@functools.cache
+def _fp32_dwconv3x3_kernel(B:int, H:int, W:int, C:int):
+  P = 4
+  WPB = (W + P - 1) // P
+  nblocks = B * H * WPB
+  kname = f"fp32_dwconv3x3_{B}_{H}_{W}_{C}"
+  def kernel(out:UOp, x:UOp, w:UOp, bias:UOp) -> UOp:
+    blk = UOp.range(nblocks, 0, AxisType.GLOBAL)
+    c = UOp.range(C, 1, AxisType.LOCAL)
+    hwpb = H * WPB
+    bt, rem = blk // hwpb, blk % hwpb
+    hh, wb = rem // WPB, rem % WPB
+    w0 = wb * P
+    xf, of, wf, bf = x.reshape(B * H * W * C), out.reshape(B * H * W * C), w.reshape(9 * C), bias.reshape(C)
+    wt = [wf.index(k * C + c).load() for k in range(9)]
+    bv = bf.index(c).load()
+    i0, i1 = UOp.const(0, dtypes.int32), UOp.const(1, dtypes.int32)
+    stores = []
+    for p in range(P):
+      ww = w0 + p
+      vw = ww < W
+      acc = bv
+      for k in range(9):
+        kh, kw = k // 3 - 1, k % 3 - 1
+        ih, iw = hh + kh, ww + kw
+        valid = vw & (ih >= i0) & (ih < H) & (iw >= i0) & (iw < W)
+        idx = ((bt * H + ih) * W + iw) * C + c
+        acc = acc + wt[k] * xf.index(idx.valid(valid)).load()
+      stores.append(of.index((((bt * H + hh) * W + ww) * C + c).valid(vw)).store(acc))
+    sink = UOp.group(*stores).end(c).end(blk)
+    return sink.sink(arg=KernelInfo(name=kname, opts_to_apply=())).simplify()
+  return kernel
+
+def _dwconv3x3_f32(x:Tensor, w:Tensor, bias:Tensor) -> Tensor:
+  B, H, W, C = x.shape
+  out = Tensor.empty(B, H, W, C, dtype=dtypes.float32, device=x.device)
+  return Tensor.custom_kernel(out, _contig_f32(x), _contig_f32(w), _contig_f32(bias),
+                              fxn=_fp32_dwconv3x3_kernel(B, H, W, C))[0]
+
 class DepthwiseConvBlock:
   """ConvNeXt block without MLP subnet from rfdetr.models.heads.segmentation."""
   def __init__(self, dim:int):
@@ -823,21 +1532,23 @@ class DepthwiseConvBlock:
     # (C,1,3,3) -> nine (1,1,1,C) per-tap channel broadcasts for an NHWC depthwise conv
     w = self.dwconv.weight.reshape(self.dim, 9)
     self._dw_w = [w[:, i].reshape(1, 1, 1, self.dim).contiguous().realize() for i in range(9)]
+    self._dw_wt = w.transpose().contiguous().realize()
     self._dw_b = self.dwconv.bias.reshape(1, 1, 1, self.dim).contiguous().realize()
     self._half, self._optimized = half, True
 
   def forward_nhwc(self, x:Tensor) -> Tensor:
     B, H, W, C = x.shape
-    xp = x.pad(((0, 0), (1, 1), (1, 1), (0, 0)))
-    y = xp[:, 0:H, 0:W, :] * self._dw_w[0]
-    for i in range(1, 9):
-      kh, kw = i // 3, i % 3
-      y = y + xp[:, kh:kh + H, kw:kw + W, :] * self._dw_w[i]
-    y = y + self._dw_b
-    y = self.norm(y)
-    y = self.pwconv1(y)
-    y = y.gelu(approximate="none")
-    return y + x
+    if _fp32_fast_device(x) and x.dtype == dtypes.float32 and C <= 1024:
+      y = _dwconv3x3_f32(x, self._dw_wt, self.dwconv.bias)
+    else:
+      xp = x.pad(((0, 0), (1, 1), (1, 1), (0, 0)))
+      y = xp[:, 0:H, 0:W, :] * self._dw_w[0]
+      for i in range(1, 9):
+        kh, kw = i // 3, i % 3
+        y = y + xp[:, kh:kh + H, kw:kw + W, :] * self._dw_w[i]
+      y = y + self._dw_b
+    y = _layer_norm_mod(self.norm, y)
+    return _linear_gelu_f32(y, self.pwconv1, residual=x)
 
   def __call__(self, x:Tensor) -> Tensor:
     if self._optimized:
@@ -845,7 +1556,7 @@ class DepthwiseConvBlock:
     inp = x
     x = self.dwconv(x)                          # N,C,H,W
     x = x.permute(0, 2, 3, 1)                    # N,H,W,C
-    x = self.norm(x)
+    x = _layer_norm_mod(self.norm, x)
     x = self.pwconv1(x)
     x = x.gelu(approximate="none")
     x = x.permute(0, 3, 1, 2)
@@ -860,8 +1571,8 @@ class SegMLPBlock:
 
   def __call__(self, x:Tensor) -> Tensor:
     inp = x
-    x = self.norm_in(x)
-    x = self.layers[0](x).gelu(approximate="none")
+    x = _layer_norm_mod(self.norm_in, x)
+    x = _linear_gelu_f32(x, self.layers[0])
     x = self.layers[2](x)
     return x + inp
 
@@ -912,7 +1623,7 @@ class SegmentationHead:
     xm = x.reshape(B * H * W, C)
     if self.spatial_features_proj is not None:
       if self._half: y = xm.half().dot(self._spatial_w, dtype=dtypes.float32) + self._spatial_b
-      else: y = xm.linear(self._spatial_w, self._spatial_b)
+      else: y = _linear_f32(xm, self._spatial_w, self._spatial_b)
       sp = y.reshape(B, H, W, self.interaction_dim)
     else:
       sp = x
@@ -923,7 +1634,7 @@ class SegmentationHead:
     if self._half:
       mask_logits = qf.half().dot(sp_t.half(), dtype=dtypes.float32).reshape(B, N, H, W)
     else:
-      mask_logits = qf.dot(sp_t).reshape(B, N, H, W)
+      mask_logits = _matmul_f32(qf, sp_t).reshape(B, N, H, W)
     return mask_logits + self.bias
 
 # ---------------------------------------------------------------------------
