@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 from tinygrad import Tensor
 from extra.models.rfdetr import (
-  RFDETR, RFDETRConfig, bilinear_grid_sample, gen_sineembed_for_position, position_embedding_sine, postprocess,
+  RFDETR, RFDETRConfig, CONFIGS, bilinear_grid_sample, gen_sineembed_for_position, position_embedding_sine, postprocess,
 )
 
 class TestRFDETR(unittest.TestCase):
@@ -56,6 +56,37 @@ class TestRFDETR(unittest.TestCase):
       model.optimize(half=half)
       out = model(x)
       self.assertEqual(out["pred_masks"].shape, (1, 4, 8, 8))
+      self.assertTrue(np.isfinite(out["pred_masks"].numpy()).all())
+
+  def test_segmentation_configs(self):
+    # published segmentation family: Nano through 2XLarge
+    expected = {
+      "rf-detr-seg-nano": (312, 26, 4, 100, 1),
+      "rf-detr-seg-small": (384, 32, 4, 100, 2),
+      "rf-detr-seg-medium": (432, 36, 5, 200, 2),
+      "rf-detr-seg-large": (504, 42, 5, 300, 2),
+      "rf-detr-seg-xlarge": (624, 52, 6, 300, 2),
+      "rf-detr-seg-2xlarge": (768, 64, 6, 300, 2),
+    }
+    for name, (res, pe, layers, queries, windows) in expected.items():
+      cfg = CONFIGS[name]
+      got = (cfg.resolution, cfg.positional_encoding_size, cfg.dec_layers, cfg.num_queries, cfg.num_windows)
+      self.assertEqual(got, (res, pe, layers, queries, windows))
+      self.assertEqual((cfg.patch_size, cfg.segmentation_head, cfg.num_select), (12, True, queries))
+
+  def test_segmentation_deep_config(self):
+    # six decoder layers and the published mask downsample ratio (mask grid = input / 4)
+    cfg = RFDETRConfig(vit_depth=2, hidden_size=32, vit_heads=2, patch_size=4, num_windows=2,
+                       out_feature_indexes=(1, 2), resolution=24, positional_encoding_size=6, hidden_dim=16,
+                       projector_blocks=1, dec_layers=6, dim_feedforward=32, sa_nheads=2, ca_nheads=2, dec_n_points=2,
+                       num_queries=4, num_select=4, num_classes=4, group_detr=2, segmentation_head=True,
+                       mask_downsample_ratio=4)
+    for half in (False, True):
+      model = RFDETR(cfg)
+      model.optimize(half=half)
+      out = model(Tensor.randn(1, 3, 24, 24))
+      self.assertEqual(out["pred_logits"].shape, (1, 4, 5))
+      self.assertEqual(out["pred_masks"].shape, (1, 4, 6, 6))
       self.assertTrue(np.isfinite(out["pred_masks"].numpy()).all())
 
   def test_postprocess(self):

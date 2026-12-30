@@ -14,7 +14,7 @@ the RF-DETR reference implementation, so ``load_state_dict`` maps 1:1 (465 tenso
 for nano).
 
 Supported here: RF-DETR detection variants Nano / Small / Medium / Large and RF-DETR-Seg
-Nano / Small at their native resolutions, unpadded inference batches, P4 projector, and
+Nano / Small / Medium / Large / XLarge / 2XLarge at their native resolutions, unpadded inference batches, P4 projector, and
 the instance segmentation head (ConvNeXt depthwise blocks + query MLP + mask einsum) with
 mask postprocessing. Not implemented yet: other resolutions (positional grid interpolation),
 P3/P5 projector scales, Base/Large-Deprecated (patch 14), keypoint heads, training.
@@ -724,8 +724,23 @@ SEG_NANO_CONFIG = RFDETRConfig(name="rf-detr-seg-nano", patch_size=12, num_windo
 SEG_SMALL_CONFIG = RFDETRConfig(name="rf-detr-seg-small", patch_size=12, num_windows=2, resolution=384,
                                  positional_encoding_size=32, dec_layers=4, num_queries=100, num_select=100,
                                  segmentation_head=True)
+SEG_MEDIUM_CONFIG = RFDETRConfig(name="rf-detr-seg-medium", patch_size=12, num_windows=2, resolution=432,
+                                  positional_encoding_size=36, dec_layers=5, num_queries=200, num_select=200,
+                                  segmentation_head=True)
+# HF published Seg-Large checkpoint uses 300 queries (the v1.14.2 Python config default of 200 does not fit its 3900-row refpoint_embed).
+SEG_LARGE_CONFIG = RFDETRConfig(name="rf-detr-seg-large", patch_size=12, num_windows=2, resolution=504,
+                                 positional_encoding_size=42, dec_layers=5, num_queries=300, num_select=300,
+                                 segmentation_head=True)
+SEG_XLARGE_CONFIG = RFDETRConfig(name="rf-detr-seg-xlarge", patch_size=12, num_windows=2, resolution=624,
+                                  positional_encoding_size=52, dec_layers=6, num_queries=300, num_select=300,
+                                  segmentation_head=True)
+SEG_2XLARGE_CONFIG = RFDETRConfig(name="rf-detr-seg-2xlarge", patch_size=12, num_windows=2, resolution=768,
+                                   positional_encoding_size=64, dec_layers=6, num_queries=300, num_select=300,
+                                   segmentation_head=True)
 CONFIGS = {"rf-detr-nano": NANO_CONFIG, "rf-detr-small": SMALL_CONFIG, "rf-detr-medium": MEDIUM_CONFIG, "rf-detr-large": LARGE_CONFIG,
-           "rf-detr-seg-nano": SEG_NANO_CONFIG, "rf-detr-seg-small": SEG_SMALL_CONFIG}
+           "rf-detr-seg-nano": SEG_NANO_CONFIG, "rf-detr-seg-small": SEG_SMALL_CONFIG,
+           "rf-detr-seg-medium": SEG_MEDIUM_CONFIG, "rf-detr-seg-large": SEG_LARGE_CONFIG,
+           "rf-detr-seg-xlarge": SEG_XLARGE_CONFIG, "rf-detr-seg-2xlarge": SEG_2XLARGE_CONFIG}
 
 MODEL_URLS = {
   "rf-detr-nano": "https://huggingface.co/Roboflow/rf-detr-nano/resolve/main/model.safetensors",
@@ -734,6 +749,11 @@ MODEL_URLS = {
   "rf-detr-large": "https://huggingface.co/Roboflow/rf-detr-large/resolve/main/model.safetensors",
   "rf-detr-seg-nano": "https://huggingface.co/Roboflow/rf-detr-seg-nano/resolve/main/model.safetensors",
   "rf-detr-seg-small": "https://huggingface.co/Roboflow/rf-detr-seg-small/resolve/main/model.safetensors",
+  "rf-detr-seg-medium": "https://huggingface.co/Roboflow/rf-detr-seg-medium/resolve/main/model.safetensors",
+  "rf-detr-seg-large": "https://huggingface.co/Roboflow/rf-detr-seg-large/resolve/main/model.safetensors",
+  "rf-detr-seg-xlarge": "https://huggingface.co/Roboflow/rf-detr-seg-xlarge/resolve/main/model.safetensors",
+  # HF repo name uses xxlarge for the 2XLarge checkpoint.
+  "rf-detr-seg-2xlarge": "https://huggingface.co/Roboflow/rf-detr-seg-xxlarge/resolve/main/model.safetensors",
 }
 
 # ---------------------------------------------------------------------------
