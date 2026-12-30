@@ -372,5 +372,23 @@ class TestTensorCores(unittest.TestCase):
                             [[Opt(OptOps.TC, 0, (-1, 2, 1)), Opt(OptOps.PADTO, 0, 4), Opt(OptOps.SPLIT, 0, (0, AxisType.UPCAST))]],
                             check_default_opt=False, atol=3e-2, rtol=1e-3)
 
+  def test_tc_opt2_odd_reduction_and_tc0_unchanged(self):
+    from tinygrad.codegen.opt.heuristic import hand_coded_optimizations
+    x = Tensor.randn(8, 145).realize()
+    ast = x.sum(-1).schedule_linear().src[-1].src[0]
+    ren = Device[Device.DEFAULT].renderer
+    with Context(TC_OPT=0):
+      s0 = hand_coded_optimizations(Scheduler(ast, ren))
+      self.assertFalse(any(o.op is OptOps.PADTO for o in s0.applied_opts))
+    with Context(TC_OPT=2):
+      s2 = hand_coded_optimizations(Scheduler(ast, ren))
+      if ren.has_local and ren.has_shared:
+        self.assertIn(Opt(OptOps.PADTO, 1, 32), s2.applied_opts)
+      else:
+        self.assertFalse(any(o.op is OptOps.PADTO for o in s2.applied_opts))
+      y = x.softmax(-1).realize()
+      ex = np.exp(x.numpy() - x.numpy().max(-1, keepdims=True))
+      np.testing.assert_allclose(y.numpy(), ex / ex.sum(-1, keepdims=True), atol=1e-5)
+
 if __name__ == '__main__':
   unittest.main()

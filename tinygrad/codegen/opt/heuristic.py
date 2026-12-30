@@ -40,12 +40,12 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       else: # attempt to upcast M, N, local N
         # Tensor core fragments are small; larger M/N tiles reuse loaded fragments.
         # TC_OPT>=2 enables this adaptive tiling when M/N are not large global-heavy shapes.
-        if TC_OPT.value >= 2 and not TC_MIN_GLOBALS:
+        if TC_OPT.value >= 2 and all(r.src[0].op is Ops.CONST for r in rngs[:2]):
           try:
             def rsz(i:int) -> int: return int(rngs[i].src[0].arg)
             n_res, m_res = rsz(0), rsz(1)
             own = {tk.rngs.index(rngs[0]), tk.rngs.index(rngs[1])}
-            extra = prod(int(tk.full_shape[i]) for i in tk.axes_of(AxisType.GLOBAL) if i not in own)
+            extra = prod(int(s) for i in tk.axes_of(AxisType.GLOBAL) if i not in own and isinstance((s:=tk.full_shape[i]), int))
             n_choice = None
             for nup, nloc in [(4,2),(4,4),(5,2),(5,4),(3,4),(3,2),(2,4),(4,1),(5,1),(3,1),(2,2),(8,2),(8,1),(2,1),(1,4),(1,2),(4,8),(1,1)]:
               if n_res % (nup*nloc) == 0 and n_res // (nup*nloc) > 1:
@@ -126,13 +126,15 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
 
   # odd-length reductions (e.g. attention softmax over 145/257): pad to a grouped 32-lane
   # reduction so threads coalesce along the reduction axis instead of serializing per row
-  if k.reduceop is not None and TC_OPT.value >= 2 and len(red_axes:=k.axes_of(AxisType.WEAK, reduce=True)) == 1:
+  if (k.reduceop is not None and TC_OPT.value >= 2 and k.ren.has_local and k.ren.has_shared
+      and len(red_axes:=k.axes_of(AxisType.WEAK, reduce=True)) == 1):
     if isinstance((sz:=k.full_shape[red_axes[0]]), int) and 16 < sz <= 300 and sz % 4 != 0 and not k.group_for_reduces:
       try:
-        k.apply_opt(Opt(OptOps.PADTO, red_axes[0], 32))
-        red_axes = k.axes_of(AxisType.WEAK, reduce=True)
-        k.apply_opt(Opt(OptOps.SPLIT, red_axes[0], (32, AxisType.LOCAL)))
-        return k
+        tk = k.copy()
+        tk.apply_opt(Opt(OptOps.PADTO, red_axes[0], 32))
+        red_axes = tk.axes_of(AxisType.WEAK, reduce=True)
+        tk.apply_opt(Opt(OptOps.SPLIT, red_axes[0], (32, AxisType.LOCAL)))
+        return tk
       except KernelOptError: pass
 
   # are we grouping? (requires local shape support)
