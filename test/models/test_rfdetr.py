@@ -14,6 +14,10 @@ class TestRFDETR(unittest.TestCase):
     out = bilinear_grid_sample(x, grid)
     self.assertEqual(out.shape, (1, 1, 2, 2))
     np.testing.assert_allclose(out.numpy().reshape(-1), [2.5, 0.25, 1.0, 1.5], atol=1e-6)
+    # out-of-bounds zeros padding must not propagate NaNs from valid pixels
+    x_nan = Tensor(np.full((1, 1, 2, 2), np.nan, dtype=np.float32))
+    g_oob = Tensor([[[[5., 5.], [-5., -5.]]]])
+    self.assertEqual(bilinear_grid_sample(x_nan, g_oob).tolist(), [[[[0.0, 0.0]]]])
 
   def test_position_encodings(self):
     pe = position_embedding_sine(4, 4, num_pos_feats=8)
@@ -32,11 +36,21 @@ class TestRFDETR(unittest.TestCase):
                        projector_blocks=1, dec_layers=2, dim_feedforward=32, sa_nheads=2, ca_nheads=2, dec_n_points=2,
                        num_queries=4, num_select=4, num_classes=4, group_detr=2)
     model = RFDETR(cfg)
-    out = model(Tensor.randn(1, 3, 16, 16))
-    self.assertEqual(out["pred_logits"].shape, (1, 4, 5))
-    self.assertEqual(out["pred_boxes"].shape, (1, 4, 4))
-    self.assertTrue(np.isfinite(out["pred_logits"].numpy()).all())
-    self.assertTrue(np.isfinite(out["pred_boxes"].numpy()).all())
+    x0, x1 = Tensor.randn(1, 3, 16, 16), Tensor.randn(1, 3, 16, 16)
+    out0 = model(x0, return_intermediates=True)
+    self.assertEqual(out0["pred_logits"].shape, (1, 4, 5))
+    self.assertEqual(out0["pred_boxes"].shape, (1, 4, 4))
+    self.assertEqual(len(out0["aux_outputs"]), 1)
+    self.assertIn("enc_outputs", out0)
+    self.assertTrue(np.isfinite(out0["pred_logits"].numpy()).all())
+    self.assertTrue(np.isfinite(out0["pred_boxes"].numpy()).all())
+    # batched inference (B=2) must match per-image outputs
+    out1 = model(x1)
+    out_b = model(x0.cat(x1, dim=0))
+    np.testing.assert_allclose(out_b["pred_logits"][0].numpy(), out0["pred_logits"][0].numpy(), atol=1e-5)
+    np.testing.assert_allclose(out_b["pred_logits"][1].numpy(), out1["pred_logits"][0].numpy(), atol=1e-5)
+    np.testing.assert_allclose(out_b["pred_boxes"][0].numpy(), out0["pred_boxes"][0].numpy(), atol=1e-5)
+    np.testing.assert_allclose(out_b["pred_boxes"][1].numpy(), out1["pred_boxes"][0].numpy(), atol=1e-5)
 
   def test_postprocess(self):
     logits = Tensor([[[2.0, 0.0, -1.0], [0.0, 1.5, 0.0]]])       # (1, 2 queries, 3 classes)

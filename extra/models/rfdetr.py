@@ -162,13 +162,13 @@ def bilinear_grid_sample(x:Tensor, grid:Tensor, align_corners:bool=False) -> Ten
     valid = (ixi >= 0) & (ixi < W) & (iyi >= 0) & (iyi < H)
     idx = (iyi.clamp(0, H - 1) * W + ixi.clamp(0, W - 1)).reshape(N, 1, Hg * Wg).expand(N, C, Hg * Wg)
     vals = flat.gather(2, idx)
-    return (vals * valid.cast(vals.dtype).reshape(N, 1, Hg * Wg)).reshape(N, C, Hg, Wg)
+    return valid.reshape(N, 1, Hg * Wg).where(vals, 0).reshape(N, C, Hg, Wg)
 
   v00, v01 = corner(ix0, iy0), corner(ix1, iy0)
   v10, v11 = corner(ix0, iy1), corner(ix1, iy1)
   out = wy0.unsqueeze(1) * (wx0.unsqueeze(1) * v00 + wx1.unsqueeze(1) * v01) + \
         wy1.unsqueeze(1) * (wx0.unsqueeze(1) * v10 + wx1.unsqueeze(1) * v11)
-  return out
+  return out.cast(x.dtype)
 
 # ---------------------------------------------------------------------------
 # Windowed DINOv2 backbone
@@ -210,7 +210,7 @@ class WindowedDinov2Embeddings:
       pix = x[:, 1:].reshape(B, num_h, num_w, cfg.hidden_size)
       # mirrors reference view/permute/reshape exactly
       pix = pix.reshape(B * nw, hp, nw, wp, cfg.hidden_size).permute(0, 2, 1, 3, 4).reshape(B * nw * nw, hp * wp, cfg.hidden_size)
-      cls_with_pos = cls_with_pos.repeat(nw * nw, 1, 1)
+      cls_with_pos = cls_with_pos.unsqueeze(1).expand(B, nw * nw, 1, cfg.hidden_size).reshape(B * nw * nw, 1, cfg.hidden_size)
       x = cls_with_pos.cat(pix, dim=1)
     if cfg.num_register_tokens > 0:
       reg = self.register_tokens.expand(x.shape[0], cfg.num_register_tokens, cfg.hidden_size)
@@ -336,7 +336,8 @@ class ConvX:
     self.act = act
 
   def __call__(self, x:Tensor) -> Tensor:
-    out = self.bn(self.conv(x))
+    out = self.conv(x)
+    if self.bn is not None: out = self.bn(out)
     if self.act == "silu": return out.silu()
     if self.act == "relu": return out.relu()
     raise ValueError(f"unsupported activation {self.act}")
@@ -515,7 +516,7 @@ class TransformerDecoder:
     self.cfg = cfg
 
   def __call__(self, tgt:Tensor, memory:Tensor, pos:Tensor, refpoints_unsigmoid:Tensor,
-               spatial_shapes:list[tuple[int, int]]) -> tuple[Tensor, Tensor]:
+               spatial_shapes:list[tuple[int, int]], return_intermediates:bool=False) -> tuple[Tensor, Tensor]:
     cfg = self.cfg
     # lite_refpoint_refine: references computed once from the initial boxes
     obj_center = refpoints_unsigmoid
@@ -523,14 +524,15 @@ class TransformerDecoder:
     query_sine_embed = gen_sineembed_for_position(obj_center, cfg.hidden_dim // 2)
     query_pos = self.ref_point_head(query_sine_embed)
     output = tgt
+    if not return_intermediates:
+      for layer in self.layers:
+        output = layer(output, memory, query_pos, refpoints_input, spatial_shapes)
+      if self.norm is not None: output = self.norm(output)
+      return output, refpoints_unsigmoid.unsqueeze(0)
     intermediates = []
     for layer in self.layers:
       output = layer(output, memory, query_pos, refpoints_input, spatial_shapes)
-      intermediates.append(self.norm(output))
-    if self.norm is not None:
-      output = self.norm(output)
-      intermediates.pop()
-      intermediates.append(output)
+      intermediates.append(self.norm(output) if self.norm is not None else output)
     return Tensor.stack(*intermediates, dim=0), refpoints_unsigmoid.unsqueeze(0)
 
 class Transformer:
@@ -558,7 +560,7 @@ class Transformer:
     scale = Tensor([[w, h]], dtype=dtypes.float32).reshape(1, 1, 1, 2)
     proposal_grid = (grid.unsqueeze(0) + 0.5) / scale
     wh = Tensor.full((1, h, w, 2), 0.05)                               # level 0: 0.05 * 2**0
-    proposals = proposal_grid.cat(wh, dim=-1).reshape(B, h * w, 4)
+    proposals = proposal_grid.cat(wh, dim=-1).expand(B, h, w, 4).reshape(B, h * w, 4)
     valid = ((proposals > 0.01) & (proposals < 0.99)).all(axis=-1, keepdim=True)
     proposals = valid.where(proposals, 0.0)
     output_memory = valid.where(memory, 0.0)
@@ -587,21 +589,24 @@ class Transformer:
     else:
       refpoints_unsigmoid = ref_l + refpoint_embed_ts
 
-    hs, references = self.decoder(tgt, memory, lvl_pos_embed, refpoints_unsigmoid, [(h, w)])
+    hs, references = self.decoder(tgt, memory, lvl_pos_embed, refpoints_unsigmoid, [(h, w)],
+                                  return_intermediates=return_intermediates)
     # heads
     outputs_class = class_embed(hs)
     coord_delta = bbox_embed(hs)
+    refs = references if return_intermediates else references[-1]
     if cfg.bbox_reparam:
-      out_cxcy = coord_delta[..., :2] * references[..., 2:] + references[..., :2]
-      out_wh = coord_delta[..., 2:].exp() * references[..., 2:]
+      out_cxcy = coord_delta[..., :2] * refs[..., 2:] + refs[..., :2]
+      out_wh = coord_delta[..., 2:].exp() * refs[..., 2:]
       outputs_coord = out_cxcy.cat(out_wh, dim=-1)
     else:
-      outputs_coord = (coord_delta + references).sigmoid()
+      outputs_coord = (coord_delta + refs).sigmoid()
+    if not return_intermediates:
+      return {"pred_logits": outputs_class, "pred_boxes": outputs_coord}
     out = {"pred_logits": outputs_class[-1], "pred_boxes": outputs_coord[-1]}
-    if return_intermediates:
-      out["aux_outputs"] = [{"pred_logits": outputs_class[i], "pred_boxes": outputs_coord[i]} for i in range(cfg.dec_layers - 1)]
-      enc_cls = self.enc_out_class_embed[0](memory_ts)
-      out["enc_outputs"] = {"pred_logits": enc_cls, "pred_boxes": refpoint_embed_ts}
+    out["aux_outputs"] = [{"pred_logits": outputs_class[i], "pred_boxes": outputs_coord[i]} for i in range(cfg.dec_layers - 1)]
+    enc_cls = self.enc_out_class_embed[0](memory_ts)
+    out["enc_outputs"] = {"pred_logits": enc_cls, "pred_boxes": refpoint_embed_ts}
     return out
 
 # ---------------------------------------------------------------------------
@@ -631,7 +636,7 @@ class RFDETR:
     return load_state_dict(model, safe_load(weights_path), strict=True, verbose=False)
 
 def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 384), num_select:int = 300,
-                threshold:float|None = None) -> dict[str, np.ndarray]:
+                threshold:float|None = None) -> dict[str, np.ndarray] | list[dict[str, np.ndarray]]:
   """Decode raw outputs into top-k detections in pixel xyxy boxes.
 
   Returns dict with scores, labels, boxes (N,4 xyxy), query_indices, sorted by score descending.

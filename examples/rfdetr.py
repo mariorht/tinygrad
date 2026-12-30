@@ -66,7 +66,7 @@ def main():
   x = preprocess_image(image, cfg.resolution)
   t0 = time.perf_counter()
   outputs = model(x)
-  outputs["pred_logits"].realize()
+  Tensor.realize(outputs["pred_logits"], outputs["pred_boxes"])
   t_fwd = time.perf_counter() - t0
 
   det = postprocess(outputs, image_size=(cfg.resolution, cfg.resolution), num_select=cfg.num_select, threshold=args.threshold)
