@@ -63,6 +63,13 @@ class TestRFDETR(unittest.TestCase):
     out = model(x)
     self.assertEqual(out["pred_masks"].shape, (2, 4, 8, 8))
     self.assertTrue(np.isfinite(out["pred_masks"].numpy()).all())
+    # optimized NHWC path (fp32 and fp16)
+    for half in (False, True):
+      model = RFDETR(cfg)
+      model.optimize(half=half)
+      out = model(x[:1])
+      self.assertEqual(out["pred_masks"].shape, (1, 4, 8, 8))
+      self.assertTrue(np.isfinite(out["pred_masks"].numpy()).all())
 
   def test_segmentation_configs(self):
     expected = {
@@ -85,11 +92,13 @@ class TestRFDETR(unittest.TestCase):
                        projector_blocks=1, dec_layers=6, dim_feedforward=32, sa_nheads=2, ca_nheads=2, dec_n_points=2,
                        num_queries=4, num_select=4, num_classes=4, group_detr=2, segmentation_head=True,
                        mask_downsample_ratio=4)
-    model = RFDETR(cfg)
-    out = model(Tensor.randn(1, 3, 24, 24))
-    self.assertEqual(out["pred_logits"].shape, (1, 4, 5))
-    self.assertEqual(out["pred_masks"].shape, (1, 4, 6, 6))
-    self.assertTrue(np.isfinite(out["pred_masks"].numpy()).all())
+    for half in (False, True):
+      model = RFDETR(cfg)
+      model.optimize(half=half)
+      out = model(Tensor.randn(1, 3, 24, 24))
+      self.assertEqual(out["pred_logits"].shape, (1, 4, 5))
+      self.assertEqual(out["pred_masks"].shape, (1, 4, 6, 6))
+      self.assertTrue(np.isfinite(out["pred_masks"].numpy()).all())
 
   def test_postprocess(self):
     logits = Tensor([[[2.0, 0.0, -1.0], [0.0, 1.5, 0.0]]])       # (1, 2 queries, 3 classes)
