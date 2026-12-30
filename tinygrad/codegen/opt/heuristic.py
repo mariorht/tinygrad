@@ -203,7 +203,8 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
 
   # final upcast of a non-reduce axis is a win for elementwise kernels, but reductions on CUDA want
   # more parallel work items (TC_OPT>=2 inference path)
-  if not k.axes_of(AxisType.UPCAST) and not (k.reduceop is not None and TC_OPT.value >= 2) and (axes:=k.upcastable_dims()) and k.full_shape[axes[-1]] % 4 == 0:
+  if not k.axes_of(AxisType.UPCAST) and not (k.reduceop is not None and TC_OPT.value >= 2) and (axes:=k.upcastable_dims()) \
+      and k.full_shape[axes[-1]] % 4 == 0:
     k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (4, AxisType.UPCAST)))
 
   # **** local groups ****

@@ -833,7 +833,8 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
     wx1, wy1 = ix - ix0f, iy - iy0f
     wx0, wy0 = 1 - wx1, 1 - wy1
     def _idx(xf:Tensor, yf:Tensor) -> tuple[Tensor, Tensor]:
-      if padding_mode == "reflection": return _reflect(xf, wx_min, wx_max).floor().cast(dtypes.int32), _reflect(yf, wy_min, wy_max).floor().cast(dtypes.int32)
+      if padding_mode == "reflection":
+        return _reflect(xf, wx_min, wx_max).floor().cast(dtypes.int32), _reflect(yf, wy_min, wy_max).floor().cast(dtypes.int32)
       return xf.cast(dtypes.int32), yf.cast(dtypes.int32)
     ix0, iy0 = _idx(ix0f, iy0f)
     ix1, iy1 = _idx(ix0f + 1, iy0f + 1)
