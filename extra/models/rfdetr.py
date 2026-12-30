@@ -23,7 +23,7 @@ Reference: https://github.com/roboflow/rf-detr (Apache-2.0)
 """
 from __future__ import annotations
 
-import ctypes, functools, math
+import ctypes, ctypes.util, functools, math, os
 from dataclasses import dataclass
 
 import numpy as np
@@ -46,6 +46,106 @@ _FP32_GEMM_CFG_SMALL_N = (128, 32, 8, 4, 1, 4, 4)
 def _fp32_fast_device(x:Tensor) -> bool:
   dev = x.device
   return isinstance(dev, str) and dev.split(":")[0] in ("CUDA", "CL")
+
+# ---------------------------------------------------------------------------
+# CPU fast path: dedicated NumPy + C/OpenMP AVX2 kernels (with optional OpenBLAS fallback).
+# When the C kernel library cannot be built, the generic tinygrad CPU path is used.
+# ---------------------------------------------------------------------------
+def _cpu_fast_device(x:Tensor) -> bool:
+  dev = x.device
+  return isinstance(dev, str) and dev.split(":")[0] == "CPU" and _openblas_sgemm() is not None
+
+def _cpu_numpy_path_device(x:Tensor) -> bool:
+  """True when the dedicated NumPy/C CPU path can run (OpenBLAS or the C kernel lib)."""
+  dev = x.device
+  if not (isinstance(dev, str) and dev.split(":")[0] == "CPU"): return False
+  try:
+    from extra.models.rfdetr_cpu_kernels import load_kernels
+    if load_kernels() is not None: return True
+  except Exception:
+    pass
+  return _openblas_sgemm() is not None
+
+_OPENBLAS_LIB = None
+
+@functools.cache
+def _openblas_sgemm():
+  global _OPENBLAS_LIB
+  candidates: list[str] = []
+  for env in ("RFDETR_OPENBLAS", "OPENBLAS_PATH"):
+    if (p := os.environ.get(env)): candidates.append(p)
+  try:
+    import scipy_openblas32  # type: ignore[import-not-found]
+    candidates.append(os.path.join(scipy_openblas32.get_lib_dir(), scipy_openblas32.get_library(fullname=True)))
+  except Exception: pass
+  for libname in ("openblas", "openblas0"):
+    if (p := ctypes.util.find_library(libname)): candidates.append(p)
+  argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+              ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_void_p, ctypes.c_int]
+  for path in candidates:
+    if not path: continue
+    try:
+      lib = ctypes.CDLL(path)
+      for sym in ("scipy_cblas_sgemm", "cblas_sgemm"):
+        fn = getattr(lib, sym, None)
+        if fn is not None:
+          fn.restype = None
+          fn.argtypes = argtypes
+          _OPENBLAS_LIB = lib
+          # honor an explicit thread cap; otherwise OpenBLAS uses its environment/default
+          if (nt := os.environ.get("RFDETR_CPU_THREADS")):
+            for sym_t in ("scipy_openblas_set_num_threads", "openblas_set_num_threads"):
+              setter = getattr(lib, sym_t, None)
+              if setter is not None:
+                setter.argtypes = [ctypes.c_int]
+                setter(int(nt))
+          return fn
+    except OSError:
+      continue
+  return None
+
+def _cpu_arr(t:Tensor) -> tuple[Tensor, np.ndarray]:
+  """Return a contiguous realized CPU Tensor and a writable NumPy view of its buffer."""
+  u = t.uop
+  while u.op in (Ops.RESHAPE, Ops.BITCAST, Ops.DETACH): u = u.src[0]
+  np_dtype = np.bool_ if t.dtype == dtypes.bool else np.float32
+  if u.op is Ops.BUFFER:
+    buf = u.buffer.ensure_allocated()
+    return t, np.frombuffer(buf.as_memoryview(allow_zero_copy=True), dtype=np_dtype).reshape(t.shape)
+  t2 = t if t.uop.contiguous_view() is not None else t.contiguous()
+  t2 = t2.realize()
+  mv = t2.uop.buffer.ensure_allocated().as_memoryview(allow_zero_copy=True)
+  return t2, np.frombuffer(mv, dtype=np_dtype).reshape(t2.shape)
+
+def _cpu_empty(shape:tuple[int, ...]) -> tuple[Tensor, np.ndarray]:
+  t = Tensor(UOp.new_buffer("CPU", prod(shape), dtypes.float32).reshape(*shape))
+  mv = t.uop.buffer.ensure_allocated().as_memoryview(allow_zero_copy=True)
+  return t, np.frombuffer(mv, dtype=np.float32).reshape(shape)
+
+def _cpu_from_numpy(a:np.ndarray) -> Tensor:
+  t, view = _cpu_empty(tuple(a.shape))
+  view[...] = np.asarray(a, dtype=np.float32).reshape(view.shape)
+  return t
+
+def _gelu_cpu_np(x:np.ndarray) -> np.ndarray:
+  one, half = np.float32(1.0), np.float32(0.5)
+  z = x * np.float32(1.0 / math.sqrt(2.0))
+  s = np.where(z < np.float32(0.0), np.float32(-1.0), one).astype(np.float32)
+  t = one / (one + np.float32(0.3275911) * s * z)
+  poly = np.float32(1.061405429)
+  for c in (-1.453152027, 1.421413741, -0.284496736, 0.254829592):
+    poly = poly * t + np.float32(c)
+  erf = s * (one - t * poly * np.exp(-(z * z)))
+  return (x * half * (one + erf)).astype(np.float32, copy=False)
+
+def _cblas_sgemm_into(fn, a2d:np.ndarray, b2d:np.ndarray, out2d:np.ndarray, trans_b:bool) -> None:
+  M, K = a2d.shape
+  N = b2d.shape[0] if trans_b else b2d.shape[1]
+  assert out2d.shape == (M, N), (out2d.shape, M, N)
+  assert b2d.shape == ((N, K) if trans_b else (K, N)), (b2d.shape, N, K, trans_b)
+  fn(101, 111, 112 if trans_b else 111, M, N, K, 1.0, a2d.ctypes.data, K,
+     b2d.ctypes.data, K if trans_b else N, 0.0, out2d.ctypes.data, N)
+
 
 def _contig_f32(t:Tensor) -> Tensor:
   return t if t.uop.contiguous_view() is not None else t.contiguous()
@@ -312,6 +412,64 @@ def _fp32_reduce_kernel(batch:int, M:int, N:int, S:int, threads:int=128, has_bia
     return of.index(dst.valid(valid)).store(acc).end(tid).end(blk).sink(arg=KernelInfo(name=kname, opts_to_apply=())).simplify()
   return kernel
 
+def _cpu_apply_epilogue(out_np:np.ndarray, bias:Tensor|None, act:str|None, residual:Tensor|None) -> None:
+  if bias is not None:
+    _, bn = _cpu_arr(bias.reshape(bias.shape[0]))
+    out_np += bn
+  if act == "gelu": out_np[...] = _gelu_cpu_np(out_np)
+  elif act == "relu": np.maximum(out_np, np.float32(0.0), out=out_np)
+  if residual is not None:
+    _, rn = _cpu_arr(residual.reshape(out_np.shape))
+    out_np += rn
+
+def _matmul_cpu(a:Tensor, b:Tensor, trans_b:bool=False, bias:Tensor|None=None, act:str|None=None,
+                out_mode:str|None=None, out_spec:tuple=(), out_shape:tuple|None=None, residual:Tensor|None=None) -> Tensor|None:
+  fn = _openblas_sgemm()
+  if fn is None or a.dtype != dtypes.float32 or b.dtype != dtypes.float32: return None
+  if bias is not None and bias.ndim != 1: return None
+  if out_mode not in (None, "attn_out"): return None
+  if b.ndim == 2:
+    if out_mode == "attn_out": return None
+    K, N = (b.shape[1], b.shape[0]) if trans_b else (b.shape[0], b.shape[1])
+    if a.shape[-1] != K: return None
+    lead = a.shape[:-1]
+    M = prod(lead) if lead else 1
+    result_shape = (out_shape if out_shape is not None else (*(lead if lead else (1,)), N))
+    if bias is not None and bias.shape[0] != N: return None
+    if residual is not None and residual.numel() != prod(result_shape): return None
+    pt, pn = _cpu_arr(a.reshape(M, K))
+    bt, bn = _cpu_arr(b.reshape(*b.shape))
+    ot, on = _cpu_empty(result_shape)
+    _cblas_sgemm_into(fn, pn, bn, on.reshape(M, N), trans_b)
+    _cpu_apply_epilogue(on, bias, act, residual)
+    return ot if out_shape is not None else ot.reshape(*lead, N)
+  if b.ndim != 3 or a.ndim < 3 or a.shape[:-2] != b.shape[:-2]: return None
+  lead = a.shape[:-2]
+  batch = prod(lead) if lead else 1
+  M, K = a.shape[-2], a.shape[-1]
+  N = b.shape[-2] if trans_b else b.shape[-1]
+  if trans_b and b.shape[-1] != K: return None
+  if not trans_b and b.shape[-2] != K: return None
+  result_shape = (out_shape if out_shape is not None else (*lead, M, N))
+  if bias is not None and bias.shape[0] != N: return None
+  if residual is not None and residual.numel() != prod(result_shape): return None
+  pt, pn = _cpu_arr(a.reshape(batch, M, K))
+  bt, bn = _cpu_arr(b.reshape(batch, *(b.shape[-2:])))
+  tmp_t, tmp_n = _cpu_empty((batch, M, N))
+  for i in range(batch):
+    _cblas_sgemm_into(fn, pn[i], bn[i], tmp_n[i], trans_b)
+  if out_mode == "attn_out":
+    B, H, Ntok, D = out_spec
+    assert batch == B * H and M == Ntok and N == D and result_shape == (B, Ntok, H * D), (out_spec, result_shape, batch, M, N)
+    ot, on = _cpu_empty(result_shape)
+    on[...] = tmp_n.reshape(B, H, Ntok, D).transpose(0, 2, 1, 3).reshape(result_shape)
+    _cpu_apply_epilogue(on, bias, act, residual)
+    return ot
+  ot, on = _cpu_empty(result_shape)
+  on[...] = tmp_n.reshape(result_shape)
+  _cpu_apply_epilogue(on, bias, act, residual)
+  return ot
+
 def _matmul_f32(a:Tensor, b:Tensor, trans_b:bool=False, bias:Tensor|None=None, act:str|None=None,
                 out_mode:str|None=None, out_spec:tuple=(), out_shape:tuple|None=None, residual:Tensor|None=None) -> Tensor:
   fallback = a.matmul(b.transpose(-2, -1)) if trans_b else a.matmul(b)
@@ -319,6 +477,10 @@ def _matmul_f32(a:Tensor, b:Tensor, trans_b:bool=False, bias:Tensor|None=None, a
   if act == "gelu": fallback = fallback.gelu(approximate="none")
   elif act == "relu": fallback = fallback.relu()
   if residual is not None: fallback = fallback + residual
+  if _cpu_fast_device(a) and a.dtype == dtypes.float32 and b.dtype == dtypes.float32:
+    r = _matmul_cpu(a, b, trans_b, bias, act, out_mode, out_spec, out_shape, residual)
+    if r is not None: return r
+    return fallback
   if not _fp32_fast_device(a) or a.dtype != dtypes.float32 or b.dtype != dtypes.float32:
     return fallback
   if bias is not None and (bias.ndim != 1):
@@ -486,6 +648,18 @@ def _fp32_qkv_kernel(B:int, Ntok:int, H:int, D:int, K:int, cfg:tuple):
 def _qkv_linear_f32(x:Tensor, weight:Tensor, bias:Tensor, H:int) -> Tensor:
   B, N, C = x.shape
   D = C // H
+  if _cpu_fast_device(x) and x.dtype == dtypes.float32:
+    if weight.dtype == dtypes.float32 and (fn := _openblas_sgemm()) is not None:
+      xt, xn = _cpu_arr(x.reshape(B * N, C))
+      wt, wn = _cpu_arr(weight)
+      bt, bn = _cpu_arr(bias)
+      qt, qn = _cpu_empty((B * N, 3 * C))
+      _cblas_sgemm_into(fn, xn, wn, qn, False)
+      qn += bn
+      qkv = qn.reshape(B, N, 3, H, D)
+      return tuple(_cpu_from_numpy(np.ascontiguousarray(qkv[:, :, part].transpose(0, 2, 1, 3))) for part in range(3))
+    qkv = x.linear(weight, bias).reshape(B, N, 3, H, D)
+    return qkv[:, :, 0].permute(0, 2, 1, 3), qkv[:, :, 1].permute(0, 2, 1, 3), qkv[:, :, 2].permute(0, 2, 1, 3)
   x2 = _contig_f32(x.reshape(B * N, C))
   w2 = _contig_f32(weight)
   b2 = _contig_f32(bias)
@@ -501,7 +675,7 @@ def _qkv_linear_f32(x:Tensor, weight:Tensor, bias:Tensor, H:int) -> Tensor:
   return qkv[0], qkv[1], qkv[2]
 
 def _linear_f32(x:Tensor, weight:Tensor, bias:Tensor|None=None, act:str|None=None, residual:Tensor|None=None) -> Tensor:
-  if not _fp32_fast_device(x) or x.dtype != dtypes.float32 or x.ndim < 2:
+  if not (_fp32_fast_device(x) or _cpu_fast_device(x)) or x.dtype != dtypes.float32 or x.ndim < 2:
     y = x.linear(weight, bias)
     if act == "gelu": y = y.gelu(approximate="none")
     elif act == "relu": y = y.relu()
@@ -509,7 +683,7 @@ def _linear_f32(x:Tensor, weight:Tensor, bias:Tensor|None=None, act:str|None=Non
   return _matmul_f32(x, weight, False, bias, act, residual=residual)
 
 def _linear_gelu_f32(x:Tensor, lin, residual:Tensor|None=None) -> Tensor:
-  if getattr(lin, "_optimized", False) and not getattr(lin, "_half", False) and _fp32_fast_device(x):
+  if getattr(lin, "_optimized", False) and not getattr(lin, "_half", False) and (_fp32_fast_device(x) or _cpu_fast_device(x)):
     return _linear_f32(x, lin.weight, lin.bias, "gelu", residual)
   y = lin(x).gelu(approximate="none")
   return y + residual if residual is not None else y
@@ -560,7 +734,20 @@ def _fp32_softmax_kernel(rows:int, N:int, scale:float):
   return kernel
 
 def _softmax_f32(x:Tensor, axis:int=-1, scale:float=1.0) -> Tensor:
-  if axis != -1 or x.dtype != dtypes.float32 or not _fp32_fast_device(x) or x.shape[-1] < 64:
+  if axis != -1: return (x * scale).softmax(axis=axis)
+  if _cpu_fast_device(x) and x.dtype == dtypes.float32:
+    N = x.shape[-1]
+    lead = x.shape[:-1]
+    rows = prod(lead) if lead else 1
+    xt, xn = _cpu_arr(x.reshape(rows, N))
+    ot, on = _cpu_empty((rows, N))
+    z = xn * np.float32(scale)
+    z = z - z.max(axis=-1, keepdims=True)
+    np.exp(z, out=z)
+    z = z / z.sum(axis=-1, keepdims=True)
+    on[...] = z
+    return ot.reshape(*lead, N)
+  if x.dtype != dtypes.float32 or not _fp32_fast_device(x) or x.shape[-1] < 64:
     return (x * scale).softmax(axis=axis)
   N = x.shape[-1]
   lead = x.shape[:-1]
@@ -617,6 +804,19 @@ def _fp32_layernorm_kernel(rows:int, N:int, eps:float):
   return kernel
 
 def _layer_norm_f32(x:Tensor, weight:Tensor|None, bias:Tensor|None, eps:float=1e-6) -> Tensor:
+  if _cpu_fast_device(x) and x.dtype == dtypes.float32 and weight is not None and bias is not None and x.ndim >= 1:
+    N = x.shape[-1]
+    lead = x.shape[:-1]
+    rows = prod(lead) if lead else 1
+    xt, xn = _cpu_arr(x.reshape(rows, N))
+    wt, wn = _cpu_arr(weight.reshape(N))
+    bt, bn = _cpu_arr(bias.reshape(N))
+    ot, on = _cpu_empty((rows, N))
+    mean = xn.mean(axis=-1, keepdims=True)
+    d = xn - mean
+    var = (d * d).mean(axis=-1, keepdims=True)
+    on[...] = d / np.sqrt(var + np.float32(eps)) * wn + bn
+    return ot.reshape(*lead, N)
   if not _fp32_fast_device(x) or x.dtype != dtypes.float32 or weight is None or bias is None or x.ndim < 1 or x.shape[-1] > 2048:
     y = x.layernorm(axis=-1, eps=eps)
     if weight is not None: y = y * weight
@@ -936,7 +1136,7 @@ class Dinov2SelfAttention:
   def __call__(self, x:Tensor) -> Tensor:
     B, N, C = x.shape
     H, D = self.num_heads, self.head_dim
-    if self._optimized and not self._half and _fp32_fast_device(x) and x.dtype == dtypes.float32 and H * D == C and D % 4 == 0 and C % 4 == 0:
+    if self._optimized and not self._half and (_fp32_fast_device(x) or _cpu_fast_device(x)) and x.dtype == dtypes.float32 and H * D == C and D % 4 == 0 and C % 4 == 0:
       q3, k3, v3 = _qkv_linear_f32(x, self._w, self._b, H)
       q3, k3, v3 = q3.reshape(B * H, N, D), k3.reshape(B * H, N, D), v3.reshape(B * H, N, D)
       attn = _matmul_f32(q3, k3, trans_b=True)
@@ -978,7 +1178,7 @@ class Dinov2MLP:
     self.fc1 = Linear(hidden_size, hidden_size * mlp_ratio, bias=True)
     self.fc2 = Linear(hidden_size * mlp_ratio, hidden_size, bias=True)
   def __call__(self, x:Tensor, residual:Tensor|None=None) -> Tensor:
-    if self.fc1._optimized and not self.fc1._half and self.fc2._optimized and not self.fc2._half and _fp32_fast_device(x):
+    if self.fc1._optimized and not self.fc1._half and self.fc2._optimized and not self.fc2._half and (_fp32_fast_device(x) or _cpu_fast_device(x)):
       return _linear_f32(_linear_gelu_f32(x, self.fc1), self.fc2.weight, self.fc2.bias, residual=residual)
     y = self.fc2(self.fc1(x).gelu(approximate="none"))
     return y + residual if residual is not None else y
@@ -1278,7 +1478,7 @@ class MultiheadAttention:
       attn = qp.dot(kp.transpose(-2, -1), dtype=dtypes.float32) / math.sqrt(hd)
       out = attn.softmax(axis=-1).half().dot(vp, dtype=dtypes.float32)
       out = out.contiguous()  # keep the AV matmul separate from the head transpose/out_proj layout conversion
-    elif _fp32_fast_device(qp):
+    elif _fp32_fast_device(qp) or _cpu_fast_device(qp):
       attn = _matmul_f32(qp, kp, trans_b=True)
       out = _matmul_f32(_softmax_f32(attn, scale=1.0 / math.sqrt(hd)), vp)
     else:
@@ -1325,6 +1525,34 @@ def _deform_attn_f32(value:Tensor, grids:Tensor, aw:Tensor, B:int, Lq:int, C:int
   return Tensor.custom_kernel(out, _contig_f32(value), _contig_f32(grids), _contig_f32(aw),
                               fxn=_fp32_deform_attn_kernel(B, Lq, C, H, hd, h, w, np_))[0]
 
+def _deform_attn_cpu(value:Tensor, grids:Tensor, aw:Tensor, B:int, Lq:int, C:int, H:int, hd:int, h:int, w:int, np_:int) -> Tensor:
+  vt, vn = _cpu_arr(value.reshape(B, h * w, C))
+  gt, gn = _cpu_arr(grids.reshape(B, Lq, H, np_, 2))
+  at, an = _cpu_arr(aw.reshape(B, Lq, H, np_))
+  ot, on = _cpu_empty((B, Lq, C))
+  vals = vn.reshape(B, h, w, H, hd)
+  gx, gy = gn[..., 0], gn[..., 1]
+  ix = ((gx + np.float32(1.0)) * np.float32(w) - np.float32(1.0)) * np.float32(0.5)
+  iy = ((gy + np.float32(1.0)) * np.float32(h) - np.float32(1.0)) * np.float32(0.5)
+  ix0f, iy0f = np.floor(ix), np.floor(iy)
+  wx1, wy1 = ix - ix0f, iy - iy0f
+  wx0, wy0 = np.float32(1.0) - wx1, np.float32(1.0) - wy1
+  ix0, iy0 = ix0f.astype(np.int32), iy0f.astype(np.int32)
+  b_idx = np.arange(B)[:, None, None, None]
+  h_idx = np.arange(H)[None, None, :, None]
+  acc = np.zeros((B, Lq, H, np_, hd), dtype=np.float32)
+  for dy, wy in ((0, wy0), (1, wy1)):
+    for dx, wx in ((0, wx0), (1, wx1)):
+      ixc, iyc = ix0 + dx, iy0 + dy
+      valid = (ixc >= 0) & (ixc < w) & (iyc >= 0) & (iyc < h)
+      if not valid.any(): continue
+      yc, xc = np.clip(iyc, 0, h - 1), np.clip(ixc, 0, w - 1)
+      gathered = vals[b_idx, yc, xc, h_idx, :]
+      acc += np.where(valid[..., None], gathered * (wx * wy)[..., None], np.float32(0.0))
+  out = (acc * an[..., None]).sum(axis=3).reshape(B, Lq, C)
+  on[...] = out
+  return ot
+
 class MSDeformAttn:
   def __init__(self, d_model:int=256, n_levels:int=1, n_heads:int=16, n_points:int=2):
     self.d_model, self.n_levels, self.n_heads, self.n_points = d_model, n_levels, n_heads, n_points
@@ -1350,9 +1578,15 @@ class MSDeformAttn:
       sampling_locations = rp[..., :2] + offsets / normalizer.reshape(1, 1, 1, self.n_levels, 1, 2)
     else:
       raise ValueError(f"reference_points last dim must be 2 or 4, got {reference_points.shape[-1]}")
-    aw = aw.softmax(axis=-1)
+    aw = _softmax_f32(aw, axis=-1)
 
     hd = C // self.n_heads
+    if _cpu_fast_device(query) and query.dtype == dtypes.float32 and value.dtype == dtypes.float32 and self.n_levels == 1:
+      h, w = spatial_shapes[0]
+      grids = (2 * sampling_locations - 1).reshape(B, Lq, self.n_heads, self.n_points, 2)
+      aws = aw.reshape(B, Lq, self.n_heads, self.n_points)
+      out = _deform_attn_cpu(value, grids, aws, B, Lq, C, self.n_heads, hd, h, w, self.n_points)
+      return self.output_proj(out)
     if _fp32_fast_device(query) and query.dtype == dtypes.float32 and value.dtype == dtypes.float32 and self.n_levels == 1:
       h, w = spatial_shapes[0]
       grids = (2 * sampling_locations - 1).reshape(B, Lq, self.n_heads, self.n_points, 2)
@@ -1536,6 +1770,20 @@ def _dwconv3x3_f32(x:Tensor, w:Tensor, bias:Tensor) -> Tensor:
   return Tensor.custom_kernel(out, _contig_f32(x), _contig_f32(w), _contig_f32(bias),
                               fxn=_fp32_dwconv3x3_kernel(B, H, W, C))[0]
 
+def _dwconv3x3_cpu(x:Tensor, w:Tensor, bias:Tensor) -> Tensor:
+  B, H, W, C = x.shape
+  xt, xn = _cpu_arr(x)
+  wt, wn = _cpu_arr(w.reshape(9, C))
+  bt, bn = _cpu_arr(bias.reshape(C))
+  ot, on = _cpu_empty((B, H, W, C))
+  xp = np.pad(xn, ((0, 0), (1, 1), (1, 1), (0, 0)), mode="constant")
+  on.fill(0)
+  for i in range(9):
+    kh, kw = i // 3, i % 3
+    on += xp[:, kh:kh + H, kw:kw + W, :] * wn[i]
+  on += bn
+  return ot
+
 class DepthwiseConvBlock:
   """ConvNeXt block without MLP subnet from rfdetr.models.heads.segmentation."""
   def __init__(self, dim:int):
@@ -1557,7 +1805,9 @@ class DepthwiseConvBlock:
 
   def forward_nhwc(self, x:Tensor) -> Tensor:
     B, H, W, C = x.shape
-    if _fp32_fast_device(x) and x.dtype == dtypes.float32 and C <= 1024:
+    if _cpu_fast_device(x) and x.dtype == dtypes.float32 and C <= 1024:
+      y = _dwconv3x3_cpu(x, self._dw_wt, self.dwconv.bias)
+    elif _fp32_fast_device(x) and x.dtype == dtypes.float32 and C <= 1024:
       y = _dwconv3x3_f32(x, self._dw_wt, self.dwconv.bias)
     else:
       xp = x.pad(((0, 0), (1, 1), (1, 1), (0, 0)))
@@ -1674,6 +1924,10 @@ class RFDETR:
 
   def __call__(self, pixel_values:Tensor, return_intermediates:bool=False):
     cfg = self.cfg
+    if (not return_intermediates and _cpu_numpy_path_device(pixel_values) and getattr(self, "_optimized", False)
+        and not getattr(self, "_half", False) and pixel_values.dtype == dtypes.float32):
+      from extra.models.rfdetr_cpu import forward_cpu_numpy
+      return forward_cpu_numpy(self, pixel_values)
     raw_feats = self.backbone[0](pixel_values)
     B, _, h, w = raw_feats[0].shape
     pos = [_cached_position_embedding(h, w, cfg.hidden_dim // 2).expand(B, -1, -1, -1)]
@@ -1726,6 +1980,10 @@ class RFDETR:
     for obj in objects:
       if isinstance(obj, Linear): obj.optimize(half)
     if self.cfg.segmentation_head: self.segmentation_head.optimize(half)
+    self._optimized, self._half = True, half
+    self._cpu_np_cache = {}
+    self._cpu_packed_cache = {}
+    self._cpu_ctx = None
 
   @staticmethod
   def load_weights(model:"RFDETR", weights_path:str|None=None, fp16:bool|None=None) -> list[Tensor]:
