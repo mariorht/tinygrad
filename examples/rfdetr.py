@@ -66,7 +66,8 @@ def main():
   x = preprocess_image(image, cfg.resolution)
   t0 = time.perf_counter()
   outputs = model(x)
-  Tensor.realize(outputs["pred_logits"], outputs["pred_boxes"])
+  if cfg.segmentation_head: Tensor.realize(outputs["pred_logits"], outputs["pred_boxes"], outputs["pred_masks"])
+  else: Tensor.realize(outputs["pred_logits"], outputs["pred_boxes"])
   t_fwd = time.perf_counter() - t0
 
   det = postprocess(outputs, image_size=(cfg.resolution, cfg.resolution), num_select=cfg.num_select, threshold=args.threshold)
@@ -75,13 +76,22 @@ def main():
   boxes[:, [0, 2]] *= orig_w / cfg.resolution
   boxes[:, [1, 3]] *= orig_h / cfg.resolution
 
-  print(f"{cfg.name}: weights {t_load:.2f}s, forward {t_fwd:.2f}s, {len(det['scores'])} detections above {args.threshold}")
+  mask_info = f", {len(det['scores'])} masks" if "masks" in det else ""
+  print(f"{cfg.name}: weights {t_load:.2f}s, forward {t_fwd:.2f}s, {len(det['scores'])} detections above {args.threshold}{mask_info}")
   for score, label, box in zip(det["scores"], det["labels"], boxes):
     name = COCO_CLASSES.get(int(label), f"class_{int(label)}")
     print(f"  {name:15s} {score:.3f}  [{box[0]:.1f}, {box[1]:.1f}, {box[2]:.1f}, {box[3]:.1f}]")
 
   if args.output:
     annotated = image.copy()
+    if "masks" in det and len(det["masks"]):
+      base = np.asarray(image, dtype=np.float32)
+      colors = np.random.default_rng(0).integers(40, 230, size=(len(det["masks"]), 3)).astype(np.float32)
+      for mask, color in zip(det["masks"], colors):
+        m_img = Image.fromarray(mask.astype(np.uint8) * 255).resize((orig_w, orig_h), Image.Resampling.NEAREST)
+        alpha = (np.asarray(m_img, dtype=np.float32) / 255.0)[..., None] * 0.45
+        base = base * (1 - alpha) + color[None, None, :] * alpha
+      annotated = Image.fromarray(np.clip(base, 0, 255).astype(np.uint8))
     draw = ImageDraw.Draw(annotated)
     for score, label, box in zip(det["scores"], det["labels"], boxes):
       name = COCO_CLASSES.get(int(label), f"class_{int(label)}")

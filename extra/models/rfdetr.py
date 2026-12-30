@@ -13,10 +13,12 @@ Weights are loaded from the official HuggingFace safetensors exports
 the RF-DETR reference implementation, so ``load_state_dict`` maps 1:1 (465 tensors
 for nano).
 
-Supported here: RF-DETR detection variants Nano / Small / Medium / Large at their
-native resolution, unpadded inference batches, P4 projector. Not implemented yet:
+Supported here: RF-DETR detection variants Nano / Small / Medium / Large and RF-DETR-Seg
+Nano / Small / Medium / Large / XLarge / 2XLarge at their native resolutions, unpadded
+inference batches, P4 projector, and the instance segmentation head (ConvNeXt depthwise
+blocks + query MLP + mask projection) with mask postprocessing. Not implemented yet:
 other resolutions (positional grid interpolation), P3/P5 projector scales,
-Base/Large-Deprecated (patch 14), segmentation/keypoint heads, training.
+Base/Large-Deprecated (patch 14), keypoint heads, training.
 
 Reference: https://github.com/roboflow/rf-detr (Apache-2.0)
 """
@@ -67,6 +69,10 @@ class RFDETRConfig:
   bbox_reparam: bool = True
   decoder_norm_type: str = "LN"
   layer_eps: float = 1e-6               # DINOv2 / projector LayerNorm
+  # segmentation head (RF-DETR-Seg)
+  segmentation_head: bool = False
+  mask_downsample_ratio: int = 4
+  seg_blocks: int | None = None         # defaults to dec_layers like the reference head
 
   @property
   def num_output_classes(self) -> int: return self.num_classes + 1
@@ -86,13 +92,43 @@ NANO_CONFIG = RFDETRConfig()
 SMALL_CONFIG = RFDETRConfig(name="rf-detr-small", resolution=512, positional_encoding_size=32, dec_layers=3)
 MEDIUM_CONFIG = RFDETRConfig(name="rf-detr-medium", resolution=576, positional_encoding_size=36, dec_layers=4)
 LARGE_CONFIG = RFDETRConfig(name="rf-detr-large", resolution=704, positional_encoding_size=44, dec_layers=4)
-CONFIGS = {"rf-detr-nano": NANO_CONFIG, "rf-detr-small": SMALL_CONFIG, "rf-detr-medium": MEDIUM_CONFIG, "rf-detr-large": LARGE_CONFIG}
+SEG_NANO_CONFIG = RFDETRConfig(
+  name="rf-detr-seg-nano", patch_size=12, num_windows=1, resolution=312, positional_encoding_size=26,
+  dec_layers=4, num_queries=100, num_select=100, segmentation_head=True)
+SEG_SMALL_CONFIG = RFDETRConfig(
+  name="rf-detr-seg-small", patch_size=12, num_windows=2, resolution=384, positional_encoding_size=32,
+  dec_layers=4, num_queries=100, num_select=100, segmentation_head=True)
+SEG_MEDIUM_CONFIG = RFDETRConfig(
+  name="rf-detr-seg-medium", patch_size=12, num_windows=2, resolution=432, positional_encoding_size=36,
+  dec_layers=5, num_queries=200, num_select=200, segmentation_head=True)
+# HF published Seg-Large checkpoint uses 300 queries (its refpoint_embed has 3900 = 300*13 rows).
+SEG_LARGE_CONFIG = RFDETRConfig(
+  name="rf-detr-seg-large", patch_size=12, num_windows=2, resolution=504, positional_encoding_size=42,
+  dec_layers=5, num_queries=300, num_select=300, segmentation_head=True)
+SEG_XLARGE_CONFIG = RFDETRConfig(
+  name="rf-detr-seg-xlarge", patch_size=12, num_windows=2, resolution=624, positional_encoding_size=52,
+  dec_layers=6, num_queries=300, num_select=300, segmentation_head=True)
+SEG_2XLARGE_CONFIG = RFDETRConfig(
+  name="rf-detr-seg-2xlarge", patch_size=12, num_windows=2, resolution=768, positional_encoding_size=64,
+  dec_layers=6, num_queries=300, num_select=300, segmentation_head=True)
+CONFIGS = {
+  "rf-detr-nano": NANO_CONFIG, "rf-detr-small": SMALL_CONFIG, "rf-detr-medium": MEDIUM_CONFIG, "rf-detr-large": LARGE_CONFIG,
+  "rf-detr-seg-nano": SEG_NANO_CONFIG, "rf-detr-seg-small": SEG_SMALL_CONFIG, "rf-detr-seg-medium": SEG_MEDIUM_CONFIG,
+  "rf-detr-seg-large": SEG_LARGE_CONFIG, "rf-detr-seg-xlarge": SEG_XLARGE_CONFIG, "rf-detr-seg-2xlarge": SEG_2XLARGE_CONFIG,
+}
 
 MODEL_URLS = {
   "rf-detr-nano": "https://huggingface.co/Roboflow/rf-detr-nano/resolve/main/model.safetensors",
   "rf-detr-small": "https://huggingface.co/Roboflow/rf-detr-small/resolve/main/model.safetensors",
   "rf-detr-medium": "https://huggingface.co/Roboflow/rf-detr-medium/resolve/main/model.safetensors",
   "rf-detr-large": "https://huggingface.co/Roboflow/rf-detr-large/resolve/main/model.safetensors",
+  "rf-detr-seg-nano": "https://huggingface.co/Roboflow/rf-detr-seg-nano/resolve/main/model.safetensors",
+  "rf-detr-seg-small": "https://huggingface.co/Roboflow/rf-detr-seg-small/resolve/main/model.safetensors",
+  "rf-detr-seg-medium": "https://huggingface.co/Roboflow/rf-detr-seg-medium/resolve/main/model.safetensors",
+  "rf-detr-seg-large": "https://huggingface.co/Roboflow/rf-detr-seg-large/resolve/main/model.safetensors",
+  "rf-detr-seg-xlarge": "https://huggingface.co/Roboflow/rf-detr-seg-xlarge/resolve/main/model.safetensors",
+  # HF repo name uses xxlarge for the 2XLarge checkpoint.
+  "rf-detr-seg-2xlarge": "https://huggingface.co/Roboflow/rf-detr-seg-xxlarge/resolve/main/model.safetensors",
 }
 
 # ---------------------------------------------------------------------------
@@ -546,7 +582,7 @@ class Transformer:
     self.enc_out_bbox_embed = [MLP(cfg.hidden_dim, cfg.hidden_dim, 4, 3) for _ in range(g)]
 
   def __call__(self, srcs:list[Tensor], pos_embeds:list[Tensor], refpoint_embed:Tensor, query_feat:Tensor,
-               class_embed:Linear, bbox_embed:MLP, return_intermediates:bool=False):
+               class_embed:Linear, bbox_embed:MLP, return_intermediates:bool=False, return_hidden:bool=False):
     cfg = self.cfg
     assert len(srcs) == 1
     src = srcs[0]
@@ -591,6 +627,7 @@ class Transformer:
 
     hs, references = self.decoder(tgt, memory, lvl_pos_embed, refpoints_unsigmoid, [(h, w)],
                                   return_intermediates=return_intermediates)
+    hs_final = hs[-1] if return_intermediates else hs
     # heads
     outputs_class = class_embed(hs)
     coord_delta = bbox_embed(hs)
@@ -602,12 +639,64 @@ class Transformer:
     else:
       outputs_coord = (coord_delta + refs).sigmoid()
     if not return_intermediates:
-      return {"pred_logits": outputs_class, "pred_boxes": outputs_coord}
-    out = {"pred_logits": outputs_class[-1], "pred_boxes": outputs_coord[-1]}
-    out["aux_outputs"] = [{"pred_logits": outputs_class[i], "pred_boxes": outputs_coord[i]} for i in range(cfg.dec_layers - 1)]
-    enc_cls = self.enc_out_class_embed[0](memory_ts)
-    out["enc_outputs"] = {"pred_logits": enc_cls, "pred_boxes": refpoint_embed_ts}
-    return out
+      out = {"pred_logits": outputs_class, "pred_boxes": outputs_coord}
+    else:
+      out = {"pred_logits": outputs_class[-1], "pred_boxes": outputs_coord[-1]}
+      out["aux_outputs"] = [{"pred_logits": outputs_class[i], "pred_boxes": outputs_coord[i]} for i in range(cfg.dec_layers - 1)]
+      enc_cls = self.enc_out_class_embed[0](memory_ts)
+      out["enc_outputs"] = {"pred_logits": enc_cls, "pred_boxes": refpoint_embed_ts}
+    return (out, hs_final) if return_hidden else out
+
+# ---------------------------------------------------------------------------
+# Segmentation head (RF-DETR-Seg)
+# ---------------------------------------------------------------------------
+class DepthwiseConvBlock:
+  """ConvNeXt block without MLP subnet from rfdetr.models.heads.segmentation."""
+  def __init__(self, dim:int):
+    self.dim = dim
+    self.dwconv = Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
+    self.norm = LayerNorm(dim, eps=1e-6)
+    self.pwconv1 = Linear(dim, dim)
+
+  def __call__(self, x:Tensor) -> Tensor:
+    inp = x
+    x = self.dwconv(x).permute(0, 2, 3, 1)
+    x = self.pwconv1(self.norm(x)).gelu(approximate="none").permute(0, 3, 1, 2)
+    return x + inp
+
+class SegMLPBlock:
+  """RF-DETR segmentation query MLP block with residual connection."""
+  def __init__(self, dim:int):
+    self.norm_in = LayerNorm(dim)
+    # index 1 stays unused to match the reference ModuleList [Linear, GELU, Linear] state-dict keys
+    self.layers = [Linear(dim, dim * 4), None, Linear(dim * 4, dim)]
+
+  def __call__(self, x:Tensor) -> Tensor:
+    inp = x
+    x = self.layers[0](self.norm_in(x)).gelu(approximate="none")
+    return self.layers[2](x) + inp
+
+class SegmentationHead:
+  def __init__(self, in_dim:int, num_blocks:int, bottleneck_ratio:int|None=1, downsample_ratio:int=4):
+    self.downsample_ratio = downsample_ratio
+    self.interaction_dim = in_dim // bottleneck_ratio if bottleneck_ratio is not None else in_dim
+    self.blocks = [DepthwiseConvBlock(in_dim) for _ in range(num_blocks)]
+    self.spatial_features_proj = Conv2d(in_dim, self.interaction_dim, kernel_size=1, bias=True) if bottleneck_ratio is not None else None
+    self.query_features_block = SegMLPBlock(in_dim)
+    self.query_features_proj = Linear(in_dim, self.interaction_dim) if bottleneck_ratio is not None else None
+    self.bias = Tensor.zeros(1)
+
+  def __call__(self, spatial_features:Tensor, query_features:Tensor|list[Tensor]|tuple[Tensor, ...], image_size:tuple[int, int]) -> Tensor:
+    if isinstance(query_features, (list, tuple)): query_features = query_features[-1]
+    th, tw = image_size[0] // self.downsample_ratio, image_size[1] // self.downsample_ratio
+    x = spatial_features.interpolate(size=(th, tw), mode="linear", align_corners=False)
+    for block in self.blocks: x = block(x)
+    if self.spatial_features_proj is not None: x = self.spatial_features_proj(x)
+    qf = self.query_features_block(query_features)
+    if self.query_features_proj is not None: qf = self.query_features_proj(qf)
+    B, N, C = qf.shape
+    H, W = x.shape[2:]
+    return qf.matmul(x.reshape(B, C, H * W)).reshape(B, N, H, W) + self.bias
 
 # ---------------------------------------------------------------------------
 # Top-level detector
@@ -621,12 +710,21 @@ class RFDETR:
     self.bbox_embed = MLP(cfg.hidden_dim, cfg.hidden_dim, 4, 3)
     self.refpoint_embed = Embedding(cfg.num_queries * cfg.group_detr, 4)
     self.query_feat = Embedding(cfg.num_queries * cfg.group_detr, cfg.hidden_dim)
+    if cfg.segmentation_head:
+      self.segmentation_head = SegmentationHead(cfg.hidden_dim, cfg.seg_blocks or cfg.dec_layers,
+                                                downsample_ratio=cfg.mask_downsample_ratio)
 
   def __call__(self, pixel_values:Tensor, return_intermediates:bool=False):
     cfg = self.cfg
     raw_feats = self.backbone[0](pixel_values)
-    _, _, h, w = raw_feats[0].shape
-    pos = [position_embedding_sine(h, w, cfg.hidden_dim // 2, normalize=True).expand(pixel_values.shape[0], -1, -1, -1)]
+    B, _, h, w = raw_feats[0].shape
+    pos = [position_embedding_sine(h, w, cfg.hidden_dim // 2, normalize=True).expand(B, -1, -1, -1)]
+    if cfg.segmentation_head:
+      out, hs_final = self.transformer(raw_feats, pos, self.refpoint_embed.weight, self.query_feat.weight,
+                                       self.class_embed, self.bbox_embed, return_intermediates=return_intermediates,
+                                       return_hidden=True)
+      out["pred_masks"] = self.segmentation_head(raw_feats[0], hs_final, (cfg.resolution, cfg.resolution))
+      return out
     return self.transformer(raw_feats, pos, self.refpoint_embed.weight, self.query_feat.weight,
                             self.class_embed, self.bbox_embed, return_intermediates=return_intermediates)
 
@@ -635,11 +733,34 @@ class RFDETR:
     if weights_path is None: weights_path = fetch(model.cfg.weight_url)
     return load_state_dict(model, safe_load(weights_path), strict=True, verbose=False)
 
+def _upsample_masks_bilinear(masks:np.ndarray, out_h:int, out_w:int) -> np.ndarray:
+  """(K,Hm,Wm) float32 mask logits -> (K,out_h,out_w) bool, matching torch F.interpolate(bilinear, align_corners=False) > 0."""
+  K, H, W = masks.shape
+  if K == 0: return np.zeros((0, out_h, out_w), dtype=bool)
+  ys = np.maximum((np.arange(out_h, dtype=np.float32) + 0.5) * (H / out_h) - 0.5, 0.0)
+  xs = np.maximum((np.arange(out_w, dtype=np.float32) + 0.5) * (W / out_w) - 0.5, 0.0)
+  y0 = np.minimum(np.floor(ys).astype(np.int64), H - 1)
+  x0 = np.minimum(np.floor(xs).astype(np.int64), W - 1)
+  y1 = np.minimum(y0 + 1, H - 1)
+  x1 = np.minimum(x0 + 1, W - 1)
+  wy = (ys - y0).astype(np.float32)
+  wx = (xs - x0).astype(np.float32)
+  wy0, wy1 = (1.0 - wy)[None, :, None], wy[None, :, None]
+  wx0, wx1 = (1.0 - wx)[None, None, :], wx[None, None, :]
+  out = np.empty((K, out_h, out_w), dtype=bool)
+  for k0 in range(0, K, 16):
+    v = masks[k0:k0 + 16]
+    vx = v[:, :, x0] * wx0 + v[:, :, x1] * wx1
+    out[k0:k0 + 16] = (vx[:, y0, :] * wy0 + vx[:, y1, :] * wy1) > 0.0
+  return out
+
 def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 384), num_select:int = 300,
                 threshold:float|None = None) -> dict[str, np.ndarray] | list[dict[str, np.ndarray]]:
   """Decode raw outputs into top-k detections in pixel xyxy boxes.
 
   Returns dict with scores, labels, boxes (N,4 xyxy), query_indices, sorted by score descending.
+  For segmentation outputs (``pred_masks`` present) also returns ``masks``: (N,H,W) bool masks
+  upsampled bilinearly to the model input resolution and thresholded at logit > 0.
   """
   H, W = image_size
   logits, boxes = outputs["pred_logits"], outputs["pred_boxes"]
@@ -653,6 +774,8 @@ def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 38
   query_idx = idx // C
   labels = idx % C
   sel_boxes = boxes.gather(1, query_idx.reshape(B, -1, 1).expand(B, idx.shape[1], 4))
+  masks_raw = outputs.get("pred_masks")
+  masks_np = masks_raw.numpy() if masks_raw is not None else None
   res = []
   for b in range(B):
     s = scores[b].numpy()
@@ -666,8 +789,14 @@ def postprocess(outputs:dict[str, Tensor], image_size:tuple[int, int] = (384, 38
     if threshold is not None:
       keep = s > threshold
       s, l, qi, xyxy = s[keep], l[keep], qi[keep], xyxy[keep]
-    res.append({"scores": s, "labels": l, "boxes": xyxy, "query_indices": qi})
+    r = {"scores": s, "labels": l, "boxes": xyxy, "query_indices": qi}
+    if masks_np is not None:
+      r["masks"] = _upsample_masks_bilinear(masks_np[b][qi].astype(np.float32), H, W)
+    res.append(r)
   return res[0] if B == 1 else res
 
-__all__ = ["RFDETR", "RFDETRConfig", "NANO_CONFIG", "SMALL_CONFIG", "MEDIUM_CONFIG", "LARGE_CONFIG", "CONFIGS",
-           "MODEL_URLS", "bilinear_grid_sample", "position_embedding_sine", "gen_sineembed_for_position", "postprocess"]
+__all__ = [
+  "RFDETR", "RFDETRConfig", "NANO_CONFIG", "SMALL_CONFIG", "MEDIUM_CONFIG", "LARGE_CONFIG",
+  "SEG_NANO_CONFIG", "SEG_SMALL_CONFIG", "SEG_MEDIUM_CONFIG", "SEG_LARGE_CONFIG", "SEG_XLARGE_CONFIG", "SEG_2XLARGE_CONFIG",
+  "CONFIGS", "MODEL_URLS", "bilinear_grid_sample", "position_embedding_sine", "gen_sineembed_for_position", "postprocess",
+]
