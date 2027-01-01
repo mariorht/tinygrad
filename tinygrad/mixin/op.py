@@ -1,5 +1,5 @@
 from __future__ import annotations
-import functools, itertools, math, string
+import functools, itertools, math, string, weakref
 from typing import TYPE_CHECKING, Any, Callable, Self, Sequence, Literal, get_args
 from tinygrad.mixin.elementwise import ElementwiseMixin
 from tinygrad.mixin.movement import MovementMixin
@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 
 ReductionStr = Literal["mean", "sum", "none"]
 
+
+_WINO_GF_CACHE: dict[int, tuple] = {}
 
 class OpMixin(ElementwiseMixin, ReduceMixin):
   def data(self) -> memoryview: raise NotImplementedError("data requires Tensor realization to host memory")
@@ -1465,11 +1467,17 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     d = d.permute(*range(len(d.shape)-len(HW),len(d.shape)), *range(len(d.shape)-len(HW))).contiguous_backward()
     tyx = d.shape[-len(HWI):]  # dim of tiling
 
-    g = weight.permute(*range(len(weight.shape)-len(HW),len(weight.shape)), *range(len(weight.shape)-len(HW)))  # move HW to the front
-
-    # compute 6x6 winograd tiles: GgGt, BtdB. contiguous so the transforms are materialized once
-    # (HWI, groups * rcout, cin) -> (HWI, bs=1, groups, rcout, cin, tyx=(1,1))
-    gfactors = g._apply_winograd_matrix(winograd_G, len(HW)).contiguous().reshape(*HWI, 1, groups, rcout, cin, *([1]*len(tyx)))
+    # Cache the transformed weights per persistent weight tensor: inference weights do not change, so the
+    # Winograd weight transform only needs to run once instead of on every forward.
+    ent = _WINO_GF_CACHE.get(id(weight))
+    if ent is not None and ent[0]() is weight:
+      gfactors = ent[1]
+    else:
+      g = weight.permute(*range(len(weight.shape)-len(HW),len(weight.shape)), *range(len(weight.shape)-len(HW)))  # move HW to the front
+      # compute 6x6 winograd tiles: GgGt, BtdB. contiguous so the transforms are materialized once
+      # (HWI, groups * rcout, cin) -> (HWI, bs=1, groups, rcout, cin, tyx=(1,1))
+      gfactors = g._apply_winograd_matrix(winograd_G, len(HW)).contiguous().reshape(*HWI, 1, groups, rcout, cin, *([1]*len(tyx))).realize()
+      _WINO_GF_CACHE[id(weight)] = (weakref.ref(weight), gfactors)
     # (HWI, bs, cin_, tyx) -> (HWI, bs, groups, 1 ,cin, *tyx)
     dfactors = d._apply_winograd_matrix(winograd_Bt, len(HW)).contiguous().reshape(*HWI, bs, groups, 1, cin, *tyx)
 
