@@ -32,14 +32,17 @@ class Scale:
   cls: tuple[int, int, int]
   fast_stem: bool = False
   p2: bool = False
+  masks: int = 0
+  proto: int = 0
+  mask: int = 0
 
 
 SCALES: dict[str, Scale] = {
-  "n": Scale("B0", (64, 128, 192), 1, (48, 64, 64), (64, 96, 128), fast_stem=True),
-  "s": Scale("B2", (128, 192, 256), 1, (64, 64, 64), (128, 128, 128)),
-  "m": Scale("B2", (192, 256, 320), 2, (64, 64, 64), (192, 192, 192)),
-  "l": Scale("B4", (256, 384, 512), 3, (64, 96, 128), (256, 320, 384), p2=True),
-  "xl": Scale("B5", (304, 432, 544), 3, (96, 128, 160), (304, 368, 432), p2=True),
+  "n": Scale("B0", (64, 128, 192), 1, (48, 64, 64), (64, 96, 128), fast_stem=True, masks=32, proto=48, mask=48),
+  "s": Scale("B2", (128, 192, 256), 1, (64, 64, 64), (128, 128, 128), masks=64, proto=96, mask=64),
+  "m": Scale("B2", (192, 256, 320), 2, (64, 64, 64), (192, 192, 192), masks=64, proto=128, mask=96),
+  "l": Scale("B4", (256, 384, 512), 3, (64, 96, 128), (256, 320, 384), p2=True, masks=64, proto=160, mask=112),
+  "xl": Scale("B5", (304, 432, 544), 3, (96, 128, 160), (304, 368, 432), p2=True, masks=80, proto=192, mask=128),
 }
 
 # HGNetv2 configs: stage -> (in_ch, mid_ch, out_ch, blocks, downsample, light_block, kernel, layers)
@@ -319,7 +322,7 @@ class DetectHead:
     self.cls_preds = [Conv2d(w, num_classes, 1, bias=True) for w in self.cls_ch]
     self.ctx_s16_to_s8 = Conv2d(self.cls_ch[1], self.cls_ch[0], 1, bias=True)
 
-  def raw(self, feats:list[Tensor], p2:Optional[Tensor]):
+  def raw(self, feats:list[Tensor], p2:Optional[Tensor], return_box_feats:bool=False):
     box_feats = []
     for i, (tower, feat) in enumerate(zip(self.box_towers, feats)):
       x = tower[0](feat)
@@ -329,11 +332,63 @@ class DetectHead:
     cls_feats[0] = cls_feats[0] + _resize_like(self.ctx_s16_to_s8(cls_feats[1]), cls_feats[0])
     boxes = [tower[2](x) for tower, x in zip(self.box_towers, box_feats)]
     scores = [pred(x) for pred, x in zip(self.cls_preds, cls_feats)]
-    return boxes, scores
+    return (boxes, scores, box_feats) if return_box_feats else (boxes, scores)
 
   def __call__(self, feats:list[Tensor], p2:Optional[Tensor]=None):
     boxes, scores = self.raw(feats, p2)
     return decode(boxes, scores, self.strides)
+
+
+class Prototypes:
+  """Mask prototypes at stride 4 from P3/P4/P5 and the P2 edge branch."""
+  def __init__(self, in_ch:tuple[int, int, int], p2_ch:int, ch:int, num_masks:int, light:bool=False):
+    self.p3_lat = ConvBNAct(in_ch[0], ch, 1)
+    self.p4_lat = ConvBNAct(in_ch[1], ch, 1)
+    self.p5_lat = ConvBNAct(in_ch[2], ch, 1)
+    self.s8_refine = DWConv(ch, ch) if light else ConvBNAct(ch, ch, 3)
+    self.p2_lat = ConvBNAct(p2_ch, ch, 1)
+    self.s4_refine1 = DWConv(ch, ch)
+    self.s4_refine2 = DWConv(ch, ch)
+    self.out_proj = ConvBNAct(ch, num_masks, 1, act=None)
+
+  def __call__(self, feats:list[Tensor], p2:Tensor) -> Tensor:
+    p3, p4, p5 = feats
+    x = self.p3_lat(p3) + _resize_like(self.p4_lat(p4), p3, "linear") + _resize_like(self.p5_lat(p5), p3, "linear")
+    x = x + self.s8_refine(x)
+    x = _resize_like(x, p2, "linear") + self.p2_lat(p2)
+    x = x + self.s4_refine1(x)
+    x = x + self.s4_refine2(x)
+    return self.out_proj(x)
+
+
+class SegmentHead(DetectHead):
+  """Detection head plus mask coefficients, prototypes and mask-IoU quality."""
+  def __init__(self, scale:Scale, num_classes:int=80, p2_ch:int=0):
+    super().__init__(scale, num_classes, p2_ch if scale.p2 else 0)
+    self.num_masks = scale.masks
+    self.proto = Prototypes(self.in_ch, p2_ch, scale.proto, scale.masks, light=scale.fast_stem)
+    ch = scale.mask
+    self.mask_stems = [[DWConv(c, ch), DWConv(ch, ch)] if i == 0 else [ConvBNAct(c, ch, 3), ConvBNAct(ch, ch, 3)]
+                       for i, c in enumerate(self.in_ch)]
+    self.mask_preds = [Conv2d(ch, scale.masks, 1, bias=True) for _ in self.in_ch]
+    self.mask_ctx_s16_to_s8 = Conv2d(ch, ch, 1, bias=True)
+    self.box_to_mask = [Conv2d(c, ch, 1, bias=True) for c in self.box_ch]
+    self.mask_iou_preds = [Conv2d(ch, 1, 1, bias=True) for _ in self.in_ch]
+
+  def raw(self, feats:list[Tensor], p2:Optional[Tensor]):
+    boxes, scores, box_feats = super().raw(feats, p2, return_box_feats=True)
+    x = [stem[1](stem[0](f)) for stem, f in zip(self.mask_stems, feats)]
+    x = [xi + b2m(bf) for xi, b2m, bf in zip(x, self.box_to_mask, box_feats)]
+    x[0] = x[0] + _resize_like(self.mask_ctx_s16_to_s8(x[1]), x[0])
+    masks = [pred(xi) for pred, xi in zip(self.mask_preds, x)]
+    quality = [pred(xi) for pred, xi in zip(self.mask_iou_preds, x)]
+    protos = self.proto(feats, p2)
+    return boxes, scores, masks, quality, protos
+
+  def __call__(self, feats:list[Tensor], p2:Optional[Tensor]):
+    boxes, scores, masks, quality, protos = self.raw(feats, p2)
+    out_boxes, out_scores = decode(boxes, scores, self.strides)
+    return (out_boxes, out_scores, _flat(masks), protos.cast(dtypes.float32), _flat(quality).sigmoid())
 
 
 _CENTER_CACHE: dict[tuple, tuple[Tensor, Tensor]] = {}
@@ -369,17 +424,17 @@ class BackboneWrapper:
 
 
 class LibreYOLO26:
-  def __init__(self, size:str="n", num_classes:int=80):
+  def __init__(self, size:str="n", num_classes:int=80, task:str="detect"):
     scale = SCALES[size]
-    self.size, self.scale, self.num_classes = size, scale, num_classes
+    self.size, self.scale, self.num_classes, self.task = size, scale, num_classes, task
     self.backbone = BackboneWrapper(scale.backbone, scale.fast_stem)
     p2_ch, *in_ch = self.backbone.net.channels
     self.neck = Neck(in_ch, scale.neck, scale.depth, attention_out=size != "n")
-    self.head = DetectHead(scale, num_classes, p2_ch if scale.p2 else 0)
+    self.head = SegmentHead(scale, num_classes, p2_ch) if task == "segment" else DetectHead(scale, num_classes, p2_ch if scale.p2 else 0)
 
   def __call__(self, x:Tensor):
     p2, *feats = self.backbone.net(x)
-    return self.head(self.neck(*feats), p2 if self.scale.p2 else None)
+    return self.head(self.neck(*feats), p2 if (self.scale.p2 or self.task == "segment") else None)
 
 
 def _conv_bn_fuse(w:np.ndarray, gamma:np.ndarray, beta:np.ndarray, mean:np.ndarray, var:np.ndarray, eps:float) -> tuple[np.ndarray, np.ndarray]:
@@ -399,6 +454,7 @@ def load_torch_checkpoint(path:str|Path, size:str|None=None) -> dict[str, np.nda
   for k, v in sd.items():
     if k.endswith(".bn.num_batches_tracked") or ".bn." in k and not (k.endswith(".bn.weight")): pass
   for k, v in sd.items():
+    if ".sem_aux." in k: continue
     if k.endswith(".conv.weight") and k.replace(".conv.weight", ".bn.weight") in keys:
       pref = k[:-len("conv.weight")]
       # dfine backbone ConvBNAct uses default BatchNorm eps=1e-5; FastStem and neck/head ConvBNAct use 1e-3
@@ -410,7 +466,7 @@ def load_torch_checkpoint(path:str|Path, size:str|None=None) -> dict[str, np.nda
       out[pref+"conv.bias"] = b
     elif ".bn." in k:
       continue
-    elif ".lab." in k:
+    elif ".lab." in k or ".sem_aux." in k:
       continue
     else:
       out[k] = v.numpy()
@@ -437,7 +493,8 @@ class LibreYOLO26Graph:
 
   Captures the full forward once and replays it with one cuGraphLaunch, removing host launch gaps.
   The input buffer is fixed (float32 NCHW, cast to fp16 inside the graph); new images are uploaded
-  with cuMemcpyHtoDAsync. Returns numpy fp16 boxes [B,N,4] and scores [B,N,C].
+  with cuMemcpyHtoDAsync. Returns a tuple of numpy arrays matching the model outputs (2 for detect,
+  5 for segment). Set copy_outs=False to skip D2H copies (pure device timing).
   """
   def __init__(self, model:LibreYOLO26, input_shape:tuple[int, ...]=(1, 3, 640, 640), warmup:int=20):
     import ctypes
@@ -451,10 +508,10 @@ class LibreYOLO26Graph:
 
     @TinyJit
     def run(inp:Tensor):
-      boxes, scores = model(inp.cast(dtypes.float16))
-      boxes, scores = boxes.contiguous(), scores.contiguous()
-      Tensor.realize(boxes, scores)
-      return boxes, scores
+      out = model(inp.cast(dtypes.float16))
+      outs = tuple(t.contiguous() for t in out) if isinstance(out, tuple) else (out.contiguous(),)
+      Tensor.realize(*outs)
+      return outs
     self._jit = run
     for _ in range(warmup):
       res = run(self._input)
@@ -470,19 +527,20 @@ class LibreYOLO26Graph:
     check(cuda.cuStreamEndCapture(self._stream, ctypes.byref(graph)))
     check(cuda.cuGraphInstantiateWithFlags(ctypes.byref(graph_exec), graph, 0))
     self._graph, self._graph_exec = graph, graph_exec
-    boxes_t, scores_t = captured
-    self._boxes_t, self._scores_t = boxes_t, scores_t
-    self._boxes_np = np.empty(boxes_t.shape, dtype=np.float16 if boxes_t.dtype == dtypes.float16 else np.float32)
-    self._scores_np = np.empty(scores_t.shape, dtype=np.float16 if scores_t.dtype == dtypes.float16 else np.float32)
-    self._boxes_buf, self._scores_buf = boxes_t.uop.buffer, scores_t.uop.buffer
-    self._boxes_ptr, self._boxes_bytes = int(self._boxes_buf.get_buf("CUDA")), self._boxes_buf.nbytes
-    self._scores_ptr, self._scores_bytes = int(self._scores_buf.get_buf("CUDA")), self._scores_buf.nbytes
+    self._tensors = captured
+    self._nps, self._ptrs, self._bytes = [], [], []
+    for t in captured:
+      np_t = np.empty(t.shape, dtype=np.float16 if t.dtype == dtypes.float16 else np.float32)
+      buf = t.uop.buffer
+      self._nps.append(np_t)
+      self._ptrs.append(int(buf.get_buf("CUDA")))
+      self._bytes.append(buf.nbytes)
+      assert buf.nbytes == np_t.nbytes, (t.shape, t.dtype, buf.nbytes, np_t.nbytes)
     in_buf = self._input.uop.buffer
     self._input_ptr, self._input_bytes = int(in_buf.get_buf("CUDA")), in_buf.nbytes
-    assert self._boxes_bytes == self._boxes_np.nbytes and self._scores_bytes == self._scores_np.nbytes
     assert self._input_bytes == int(np.prod(self._input_shape)) * 4
 
-  def __call__(self, input_np:np.ndarray|None=None, copy:bool=False):
+  def __call__(self, input_np:np.ndarray|None=None, copy:bool=True, copy_outs:bool=True):
     cuda, check = self._cuda, self._check
     if input_np is not None:
       arr = np.ascontiguousarray(input_np, dtype=np.float32)
@@ -491,7 +549,15 @@ class LibreYOLO26Graph:
       check(cuda.cuMemcpyHtoDAsync_v2(self._input_ptr, arr.ctypes.data, self._input_bytes, self._stream))
     check(cuda.cuGraphLaunch(self._graph_exec, self._stream))
     check(cuda.cuStreamSynchronize(self._stream))
-    check(cuda.cuMemcpyDtoH_v2(self._boxes_np.ctypes.data, self._boxes_ptr, self._boxes_bytes))
-    check(cuda.cuMemcpyDtoH_v2(self._scores_np.ctypes.data, self._scores_ptr, self._scores_bytes))
-    if copy: return self._boxes_np.copy(), self._scores_np.copy()
-    return self._boxes_np, self._scores_np
+    if not copy_outs: return self._nps
+    if copy:
+      return tuple(np.empty(0, dtype=a.dtype) for a in self._nps) if False else tuple(self._copy_out(i) for i in range(len(self._nps)))
+    for i in range(len(self._nps)):
+      check(cuda.cuMemcpyDtoH_v2(self._nps[i].ctypes.data, self._ptrs[i], self._bytes[i]))
+    return tuple(self._nps)
+
+  def _copy_out(self, i:int):
+    arr = self._nps[i]
+    out = np.empty_like(arr)
+    self._check(self._cuda.cuMemcpyDtoH_v2(out.ctypes.data, self._ptrs[i], self._bytes[i]))
+    return out
