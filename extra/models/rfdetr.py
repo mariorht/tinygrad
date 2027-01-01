@@ -34,6 +34,10 @@ from tinygrad.helpers import fetch, prod
 from tinygrad.nn import Conv2d, Embedding, LayerNorm
 from tinygrad.nn.state import get_state_dict, load_state_dict, safe_load
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, AxisType
+from extra.models import rfdetr_fp16_kernels as _RK
+
+def _use_rfdetr_wmma(x:Tensor) -> bool:
+  return os.environ.get("RFDETR_WMMA", "1") != "0" and _RK.rfdetr_wmma_supported(x)
 
 # ---------------------------------------------------------------------------
 # Optimized fp32 SIMT GEMM (CUDA/OpenCL) – shared-memory tiled, register-blocked,
@@ -683,9 +687,19 @@ def _linear_f32(x:Tensor, weight:Tensor, bias:Tensor|None=None, act:str|None=Non
   return _matmul_f32(x, weight, False, bias, act, residual=residual)
 
 def _linear_gelu_f32(x:Tensor, lin, residual:Tensor|None=None) -> Tensor:
+  if getattr(lin, "_optimized", False) and getattr(lin, "_half", False) and getattr(lin, "_wmma", False):
+    return _RK.wmma_linear(x, lin._w_nk, lin.bias, act="gelu", residual=residual)
   if getattr(lin, "_optimized", False) and not getattr(lin, "_half", False) and (_fp32_fast_device(x) or _cpu_fast_device(x)):
     return _linear_f32(x, lin.weight, lin.bias, "gelu", residual)
   y = lin(x).gelu(approximate="none")
+  return y + residual if residual is not None else y
+
+def _linear_relu(x:Tensor, lin, residual:Tensor|None=None) -> Tensor:
+  if getattr(lin, "_optimized", False) and getattr(lin, "_half", False) and getattr(lin, "_wmma", False):
+    return _RK.wmma_linear(x, lin._w_nk, lin.bias, act="relu", residual=residual)
+  if getattr(lin, "_optimized", False) and not getattr(lin, "_half", False) and (_fp32_fast_device(x) or _cpu_fast_device(x)):
+    return _linear_f32(x, lin.weight, lin.bias, "relu", residual)
+  y = lin(x).relu()
   return y + residual if residual is not None else y
 
 @functools.cache
@@ -758,10 +772,10 @@ def _softmax_f32(x:Tensor, axis:int=-1, scale:float=1.0) -> Tensor:
   return y.reshape(*lead, N)
 
 @functools.cache
-def _fp32_layernorm_kernel(rows:int, N:int, eps:float):
+def _fp32_layernorm_kernel(rows:int, N:int, eps:float, act:str|None=None):
   threads = 32 if N <= 512 else 64 if N <= 1024 else 128
   steps = (N + threads - 1) // threads
-  kname = f"fp32_layernorm_{rows}_{N}"
+  kname = f"fp32_layernorm_{rows}_{N}" + (f"_{act}" if act else "")
   def kernel(out:UOp, x:UOp, w:UOp, b:UOp) -> UOp:
     row = UOp.range(rows, 0, AxisType.GLOBAL)
     tid = UOp.range(threads, 1, AxisType.LOCAL)
@@ -798,12 +812,16 @@ def _fp32_layernorm_kernel(rows:int, N:int, eps:float):
       wv = wf.index(idx.valid(valid)).load()
       bv = bf.index(idx.valid(valid)).load()
       y = (v - mean) * inv * wv + bv
+      if act == "silu":
+        y = y * (UOp.const(1.0, dtypes.float32) + (y * UOp.const(-1.0, dtypes.float32)).exp()).reciprocal()
+      elif act == "relu":
+        y = y.maximum(UOp.const(0.0, dtypes.float32))
       stores.append(outf.index((row * N + idx).valid(valid)).store(y))
     sink = UOp.group(*stores)
     return sink.end(tid).end(row).sink(arg=KernelInfo(name=kname, opts_to_apply=())).simplify()
   return kernel
 
-def _layer_norm_f32(x:Tensor, weight:Tensor|None, bias:Tensor|None, eps:float=1e-6) -> Tensor:
+def _layer_norm_f32(x:Tensor, weight:Tensor|None, bias:Tensor|None, eps:float=1e-6, act:str|None=None) -> Tensor:
   if _cpu_fast_device(x) and x.dtype == dtypes.float32 and weight is not None and bias is not None and x.ndim >= 1:
     N = x.shape[-1]
     lead = x.shape[:-1]
@@ -815,12 +833,17 @@ def _layer_norm_f32(x:Tensor, weight:Tensor|None, bias:Tensor|None, eps:float=1e
     mean = xn.mean(axis=-1, keepdims=True)
     d = xn - mean
     var = (d * d).mean(axis=-1, keepdims=True)
-    on[...] = d / np.sqrt(var + np.float32(eps)) * wn + bn
+    y_np = d / np.sqrt(var + np.float32(eps)) * wn + bn
+    if act == "silu": y_np = y_np / (np.float32(1.0) + np.exp(-y_np))
+    elif act == "relu": y_np = np.maximum(y_np, np.float32(0.0))
+    on[...] = y_np
     return ot.reshape(*lead, N)
   if not _fp32_fast_device(x) or x.dtype != dtypes.float32 or weight is None or bias is None or x.ndim < 1 or x.shape[-1] > 2048:
     y = x.layernorm(axis=-1, eps=eps)
     if weight is not None: y = y * weight
     if bias is not None: y = y + bias
+    if act == "silu": y = y.silu()
+    elif act == "relu": y = y.relu()
     return y
   N = x.shape[-1]
   lead = x.shape[:-1]
@@ -829,7 +852,7 @@ def _layer_norm_f32(x:Tensor, weight:Tensor|None, bias:Tensor|None, eps:float=1e
   w2 = _contig_f32(weight.reshape(N))
   b2 = _contig_f32(bias.reshape(N))
   out = Tensor.empty(rows, N, dtype=dtypes.float32, device=x.device)
-  y = Tensor.custom_kernel(out, x2, w2, b2, fxn=_fp32_layernorm_kernel(rows, N, float(eps)))[0]
+  y = Tensor.custom_kernel(out, x2, w2, b2, fxn=_fp32_layernorm_kernel(rows, N, float(eps), act))[0]
   return y.reshape(*lead, N)
 
 def _layer_norm_mod(m, x:Tensor) -> Tensor:
@@ -844,10 +867,13 @@ class Linear:
     self.bias = Tensor.uniform(out_features, low=-bound, high=bound) if bias else None
     self._optimized = False
     self._half = False
+    self._wmma = False
 
   def __call__(self, x:Tensor, residual:Tensor|None=None) -> Tensor:
     if self._optimized:
       if self._half:
+        if self._wmma:
+          return _RK.wmma_linear(x, self._w_nk, self.bias, residual=residual)
         y = x.half().dot(self.weight, dtype=dtypes.float32) + self.bias if self.bias is not None else x.half().dot(self.weight, dtype=dtypes.float32)
         return y + residual if residual is not None else y
       return _linear_f32(x, self.weight, self.bias, residual=residual)
@@ -856,10 +882,16 @@ class Linear:
 
   def optimize(self, half:bool=False) -> None:
     if self._optimized: return
+    if half and _use_rfdetr_wmma(self.weight):
+      self._w_nk = self.weight.half().contiguous().realize()
+      self.weight = self._w_nk
+      if self.bias is not None: self.bias = self.bias.contiguous().realize()
+      self._half, self._wmma, self._optimized = True, True, True
+      return
     w = self.weight.transpose().contiguous()
     self.weight = (w.half() if half else w).contiguous().realize()
     if self.bias is not None: self.bias = self.bias.contiguous().realize()
-    self._half, self._optimized = half, True
+    self._half, self._wmma, self._optimized = half, False, True
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -977,7 +1009,7 @@ class MLP:
     self.layers = [Linear(n, k) for n, k in zip([input_dim] + h, h + [output_dim])]
 
   def __call__(self, x:Tensor) -> Tensor:
-    for i, layer in enumerate(self.layers): x = layer(x).relu() if i < self.num_layers - 1 else layer(x)
+    for i, layer in enumerate(self.layers): x = _linear_relu(x, layer) if i < self.num_layers - 1 else layer(x)
     return x
 
 class ChannelLayerNorm:
@@ -1060,15 +1092,20 @@ def bilinear_grid_sample(x:Tensor, grid:Tensor, align_corners:bool=False) -> Ten
 class PatchEmbeddings:
   def __init__(self, num_channels:int, hidden_size:int, patch_size:int):
     self.projection = Conv2d(num_channels, hidden_size, kernel_size=patch_size, stride=patch_size)
-    self._optimized, self._half = False, False
+    self._optimized, self._half, self._wmma = False, False, False
 
   def optimize(self, half:bool=False) -> None:
     if self._optimized: return
     # patch conv (kernel=stride=patch) is exactly a patchify + GEMM: (B, N, C*ps*ps) @ (C*ps*ps, hidden)
+    if half and _use_rfdetr_wmma(self.projection.weight):
+      self._w_nk = self.projection.weight.reshape(self.projection.weight.shape[0], -1).half().contiguous().realize()
+      self._b = self.projection.bias.contiguous().realize() if self.projection.bias is not None else None
+      self._half, self._wmma, self._optimized = True, True, True
+      return
     w = self.projection.weight.reshape(self.projection.weight.shape[0], -1).transpose().contiguous()
     self._w = (w.half() if half else w).contiguous().realize()
     self._b = self.projection.bias.contiguous().realize() if self.projection.bias is not None else None
-    self._half, self._optimized = half, True
+    self._half, self._wmma, self._optimized = half, False, True
 
   def __call__(self, pixel_values:Tensor) -> Tensor:
     if not self._optimized: return self.projection(pixel_values).flatten(2).transpose(1, 2)
@@ -1077,6 +1114,8 @@ class PatchEmbeddings:
     nh, nw = H // ps, W // ps
     x = pixel_values.reshape(B, C, nh, ps, nw, ps).permute(0, 2, 4, 1, 3, 5).reshape(B, nh * nw, C * ps * ps)
     if self._half:
+      if self._wmma:
+        return _RK.wmma_linear(x, self._w_nk, self._b)
       y = x.half().dot(self._w, dtype=dtypes.float32)
       return y + self._b if self._b is not None else y
     return _linear_f32(x, self._w, self._b)
@@ -1123,19 +1162,27 @@ class Dinov2SelfAttention:
     self.query = Linear(hidden_size, hidden_size, bias=True)
     self.key = Linear(hidden_size, hidden_size, bias=True)
     self.value = Linear(hidden_size, hidden_size, bias=True)
-    self._optimized, self._half = False, False
+    self._optimized, self._half, self._wmma = False, False, False
 
   def optimize(self, half:bool=False) -> None:
     if self._optimized: return
-    # fuse Q/K/V into one (in, 3*out) matrix: one bigger GEMM + one input cast instead of three
+    # fuse Q/K/V into one matrix: one bigger GEMM instead of three
+    if half and _use_rfdetr_wmma(self.query.weight):
+      self._w_nk = Tensor.cat(self.query.weight, self.key.weight, self.value.weight, dim=0).half().contiguous().realize()
+      self._b = Tensor.cat(self.query.bias, self.key.bias, self.value.bias, dim=0).contiguous().realize()
+      self._half, self._wmma, self._optimized = True, True, True
+      return
     w = Tensor.cat(self.query.weight, self.key.weight, self.value.weight, dim=0).transpose().contiguous()
     self._w = (w.half() if half else w).contiguous().realize()
     self._b = Tensor.cat(self.query.bias, self.key.bias, self.value.bias, dim=0).contiguous().realize()
-    self._half, self._optimized = half, True
+    self._half, self._wmma, self._optimized = half, False, True
 
   def __call__(self, x:Tensor) -> Tensor:
     B, N, C = x.shape
     H, D = self.num_heads, self.head_dim
+    if self._optimized and self._half and self._wmma and H * D == C and D % 8 == 0:
+      q, k, v = _RK.wmma_proj_heads_f16(x, self._w_nk, self._b, H, 3)
+      return _RK.flash_attn_fp16(q, k, v, 1.0 / math.sqrt(D))
     if self._optimized and not self._half and (_fp32_fast_device(x) or _cpu_fast_device(x)) and x.dtype == dtypes.float32 and H * D == C and D % 4 == 0 and C % 4 == 0:
       q3, k3, v3 = _qkv_linear_f32(x, self._w, self._b, H)
       q3, k3, v3 = q3.reshape(B * H, N, D), k3.reshape(B * H, N, D), v3.reshape(B * H, N, D)
@@ -1178,6 +1225,8 @@ class Dinov2MLP:
     self.fc1 = Linear(hidden_size, hidden_size * mlp_ratio, bias=True)
     self.fc2 = Linear(hidden_size * mlp_ratio, hidden_size, bias=True)
   def __call__(self, x:Tensor, residual:Tensor|None=None) -> Tensor:
+    if self.fc1._optimized and self.fc1._half and self.fc1._wmma and self.fc2._optimized and self.fc2._wmma:
+      return self.fc2(_linear_gelu_f32(x, self.fc1), residual=residual)
     if self.fc1._optimized and not self.fc1._half and self.fc2._optimized and not self.fc2._half and (_fp32_fast_device(x) or _cpu_fast_device(x)):
       return _linear_f32(_linear_gelu_f32(x, self.fc1), self.fc2.weight, self.fc2.bias, residual=residual)
     y = self.fc2(self.fc1(x).gelu(approximate="none"))
@@ -1279,13 +1328,21 @@ class ConvX:
     self.conv = Conv2d(c1, c2, kernel_size, stride=stride, padding=pad, bias=False)
     self.bn = ChannelLayerNorm(c2, eps=1e-6) if layer_norm else None
     self.act = act
-    self._optimized, self._half = False, False
+    self._optimized, self._half, self._wmma = False, False, False
 
   def optimize(self, half:bool=False) -> None:
     if self._optimized: return
     w = self.conv.weight  # (out, in, k, k)
     out_c, in_c, k, _ = w.shape
     assert self.conv.stride == (1, 1) or self.conv.stride == 1, "optimized ConvX only supports stride 1"
+    if half and _use_rfdetr_wmma(w) and k in (1, 3):
+      if k == 1:
+        self._w_nk = w.reshape(out_c, in_c).half().contiguous().realize()
+      else:
+        self._w_ohwi = w.permute(0, 2, 3, 1).half().contiguous().realize()
+      self._k = k
+      self._half, self._wmma, self._optimized = True, True, True
+      return
     if k == 1:
       wm = w.reshape(out_c, in_c).transpose().contiguous()                 # (in, out)
     elif k == 3:
@@ -1294,9 +1351,22 @@ class ConvX:
     else:
       return
     self._w = (wm.half() if half else wm).contiguous().realize()
-    self._half, self._optimized = half, True
+    self._half, self._wmma, self._optimized = half, False, True
+
+  def forward_nhwc(self, x:Tensor) -> Tensor:
+    if self._k == 1:
+      out = _RK.wmma_linear(x, self._w_nk)
+    else:
+      out = _RK.wmma_conv3x3_nhwc(x, self._w_ohwi)
+    if self.bn is not None:
+      return _layer_norm_f32(out, self.bn.weight, self.bn.bias, self.bn.eps, act=self.act)
+    if self.act == "silu": return out.silu()
+    if self.act == "relu": return out.relu()
+    raise ValueError(f"unsupported activation {self.act}")
 
   def __call__(self, x:Tensor) -> Tensor:
+    if self._optimized and self._wmma:
+      return self.forward_nhwc(x.permute(0, 2, 3, 1).contiguous()).permute(0, 3, 1, 2)
     if not self._optimized:
       out = self.conv(x)
       if self.bn is not None: out = self.bn(out)
@@ -1314,7 +1384,7 @@ class ConvX:
       y = xm.dot(self._w, dtype=dtypes.float32) if self._half else _linear_f32(xm, self._w, None)
       out = y.reshape(B, H, W, out_c)
       if self.bn is not None:
-        out = _layer_norm_f32(out, self.bn.weight, self.bn.bias, self.bn.eps)
+        return _layer_norm_f32(out, self.bn.weight, self.bn.bias, self.bn.eps, act=self.act).permute(0, 3, 1, 2)
       if self.act == "silu": out = out.silu()
       elif self.act == "relu": out = out.relu()
       else: raise ValueError(f"unsupported activation {self.act}")
@@ -1330,6 +1400,10 @@ class Bottleneck:
     self.cv2 = ConvX(c_, c2, 3, 1, act=act, layer_norm=layer_norm)
     self.add = shortcut and c1 == c2
 
+  def forward_nhwc(self, x:Tensor) -> Tensor:
+    out = self.cv2.forward_nhwc(self.cv1.forward_nhwc(x))
+    return x + out if self.add else out
+
   def __call__(self, x:Tensor) -> Tensor:
     out = self.cv2(self.cv1(x))
     return x + out if self.add else out
@@ -1340,6 +1414,13 @@ class C2f:
     self.cv1 = ConvX(c1, 2 * self.c, 1, 1, act=act, layer_norm=layer_norm)
     self.cv2 = ConvX((2 + n) * self.c, c2, 1, 1, act=act, layer_norm=layer_norm)
     self.m = [Bottleneck(self.c, self.c, shortcut, e=1.0, act=act, layer_norm=layer_norm) for _ in range(n)]
+
+  def forward_nhwc(self, x:Tensor) -> Tensor:
+    y = self.cv1.forward_nhwc(x)
+    s0, s1 = _RK.nhwc_split2_f32(y)
+    outs = [s0, s1]
+    for m in self.m: outs.append(m.forward_nhwc(outs[-1]))
+    return self.cv2.forward_nhwc(_RK.nhwc_cat_f32(outs))
 
   def __call__(self, x:Tensor) -> Tensor:
     y = self.cv1(x)
@@ -1358,8 +1439,16 @@ class MultiScaleProjector:
 
   def __call__(self, xs:list[Tensor]) -> list[Tensor]:
     assert len(self.stages) == 1
+    c2f, cln = self.stages[0]
+    if c2f.cv1._optimized and c2f.cv1._wmma:
+      # Keep the entire C2f + final ChannelLayerNorm in NHWC (no per-layer NCHW<->NHWC transposes, no im2col)
+      xs_nhwc = [t.permute(0, 2, 3, 1).contiguous() for t in xs]
+      feat_nhwc = xs_nhwc[0] if len(xs_nhwc) == 1 else _RK.nhwc_cat_f32(xs_nhwc)
+      out_nhwc = c2f.forward_nhwc(feat_nhwc)
+      out_nhwc = _layer_norm_f32(out_nhwc, cln.weight, cln.bias, cln.eps)
+      return [out_nhwc.permute(0, 3, 1, 2)]
     feat = xs[0] if len(xs) == 1 else xs[0].cat(*xs[1:], dim=1)
-    return [self.stages[0][1](self.stages[0][0](feat))]
+    return [cln(c2f(feat))]
 
 class Backbone:
   """Mirrors `backbone.0`."""
@@ -1442,11 +1531,20 @@ class MultiheadAttention:
     self.out_proj = Linear(embed_dim, embed_dim, bias=True)
     self._optimized = False
     self._half = False
+    self._wmma = False
 
   def optimize(self, half:bool=False) -> None:
     if self._optimized: return
     C = self.embed_dim
     # fuse Q and K projection (same input in this decoder), keep V separate (its input is tgt without query_pos)
+    if half and _use_rfdetr_wmma(self.in_proj_weight):
+      self._wqk_nk = self.in_proj_weight[:2 * C].half().contiguous().realize()
+      self._wv_nk = self.in_proj_weight[2 * C:].half().contiguous().realize()
+      self._bqk = self.in_proj_bias[:2 * C].contiguous().realize()
+      self._bv = self.in_proj_bias[2 * C:].contiguous().realize()
+      self.out_proj.optimize(half)
+      self._half, self._wmma, self._optimized = True, True, True
+      return
     wqk = Tensor.cat(self.in_proj_weight[:C], self.in_proj_weight[C:2 * C], dim=0).transpose().contiguous()
     wv = self.in_proj_weight[2 * C:].transpose().contiguous()
     self._wqk = (wqk.half() if half else wqk).contiguous().realize()
@@ -1454,11 +1552,15 @@ class MultiheadAttention:
     self._bqk = self.in_proj_bias[:2 * C].contiguous().realize()
     self._bv = self.in_proj_bias[2 * C:].contiguous().realize()
     self.out_proj.optimize(half)
-    self._half, self._optimized = half, True
+    self._half, self._wmma, self._optimized = half, False, True
 
   def __call__(self, q:Tensor, k:Tensor, v:Tensor) -> Tensor:
     B, N, C = q.shape
     hd = C // self.num_heads
+    if self._optimized and self._half and self._wmma and hd % 8 == 0:
+      qp, kp = _RK.wmma_proj_heads_f16(q, self._wqk_nk, self._bqk, self.num_heads, 2)
+      vp, = _RK.wmma_proj_heads_f16(v, self._wv_nk, self._bv, self.num_heads, 1)
+      return self.out_proj(_RK.flash_attn_fp16(qp, kp, vp, 1.0 / math.sqrt(hd)))
     def project(t:Tensor, w:Tensor, b:Tensor) -> Tensor:
       return t.linear(w, b).reshape(B, N, self.num_heads, hd).permute(0, 2, 1, 3)
     if self._optimized:
@@ -1623,7 +1725,7 @@ class TransformerDecoderLayer:
     q = k = tgt + query_pos
     tgt = _layer_norm_mod(self.norm1, tgt + self.self_attn(q, k, tgt))
     tgt = _layer_norm_mod(self.norm2, tgt + self.cross_attn(tgt + query_pos, reference_points, memory, spatial_shapes))
-    tgt = _layer_norm_mod(self.norm3, tgt + self.linear2(self.linear1(tgt).relu()))
+    tgt = _layer_norm_mod(self.norm3, self.linear2(_linear_relu(tgt, self.linear1), residual=tgt))
     return tgt
 
 class TransformerDecoder:
@@ -1855,7 +1957,7 @@ class SegmentationHead:
     self.query_features_block = SegMLPBlock(in_dim)
     self.query_features_proj = Linear(in_dim, self.interaction_dim) if bottleneck_ratio is not None else None
     self.bias = Tensor.zeros(1)
-    self._optimized, self._half = False, False
+    self._optimized, self._half, self._wmma = False, False, False
 
   def optimize(self, half:bool=False) -> None:
     if self._optimized: return
@@ -1863,13 +1965,17 @@ class SegmentationHead:
     self.query_features_block.layers[0].optimize(half)
     self.query_features_block.layers[2].optimize(half)
     if self.query_features_proj is not None: self.query_features_proj.optimize(half)
+    wmma = half and _use_rfdetr_wmma(self.bias)
     if self.spatial_features_proj is not None:
       out_c, in_c = self.spatial_features_proj.weight.shape[:2]
-      w = self.spatial_features_proj.weight.reshape(out_c, in_c).transpose().contiguous()  # (in,out)
-      self._spatial_w = (w.half() if half else w).contiguous().realize()
+      if wmma:
+        self._spatial_w_nk = self.spatial_features_proj.weight.reshape(out_c, in_c).half().contiguous().realize()
+      else:
+        w = self.spatial_features_proj.weight.reshape(out_c, in_c).transpose().contiguous()  # (in,out)
+        self._spatial_w = (w.half() if half else w).contiguous().realize()
       self._spatial_b = self.spatial_features_proj.bias.contiguous().realize()
     self.bias = self.bias.contiguous().realize()
-    self._half, self._optimized = half, True
+    self._half, self._wmma, self._optimized = half, wmma, True
 
   def __call__(self, spatial_features:Tensor, query_features, image_size:tuple[int, int]) -> Tensor:
     if isinstance(query_features, (list, tuple)): query_features = query_features[-1]
@@ -1891,7 +1997,8 @@ class SegmentationHead:
     B, H, W, C = x.shape
     xm = x.reshape(B * H * W, C)
     if self.spatial_features_proj is not None:
-      if self._half: y = xm.half().dot(self._spatial_w, dtype=dtypes.float32) + self._spatial_b
+      if self._half and self._wmma: y = _RK.wmma_linear(xm, self._spatial_w_nk, self._spatial_b)
+      elif self._half: y = xm.half().dot(self._spatial_w, dtype=dtypes.float32) + self._spatial_b
       else: y = _linear_f32(xm, self._spatial_w, self._spatial_b)
       sp = y.reshape(B, H, W, self.interaction_dim)
     else:
@@ -1899,6 +2006,8 @@ class SegmentationHead:
     qf = self.query_features_block(query_features)
     if self.query_features_proj is not None: qf = self.query_features_proj(qf)
     B, N, C = qf.shape
+    if self._half and self._wmma and B == 1:
+      return _RK.wmma_linear(qf[0], sp.reshape(H * W, C), self.bias, scalar_bias=True).reshape(1, N, H, W)
     sp_t = sp.reshape(B, H * W, C).transpose(1, 2).contiguous()  # B,C,HW
     if self._half:
       mask_logits = qf.half().dot(sp_t.half(), dtype=dtypes.float32).reshape(B, N, H, W)
