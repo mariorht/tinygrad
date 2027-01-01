@@ -13,7 +13,7 @@ so loading is a 1:1 mapping.
 """
 from __future__ import annotations
 
-import math
+import math, os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -21,6 +21,7 @@ from typing import Optional
 import numpy as np
 from tinygrad import Tensor, TinyJit, dtypes, nn
 from tinygrad.nn.state import get_state_dict, load_state_dict
+from extra.models import libreyolo26_kernels as _K
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,15 @@ class ConvBNAct:
     if self.act == "relu": return y.relu()
     return y
 
+  def forward_nhwc(self, x:Tensor, res:Optional[Tensor]=None, out_nchw_f32:bool=False) -> Tensor:
+    c = self.conv
+    k = c.weight.shape[2]
+    if c.groups > 1:
+      return _K.nhwc_dwconv(x, c.weight, c.bias, stride=c.stride, padding=c.padding, act=self.act, res=res)
+    if k == 1:
+      return _K.nhwc_conv1x1(x, c.weight, c.bias, act=self.act, res=res, out_nchw_f32=out_nchw_f32)
+    return _K.nhwc_conv_kxk(x, c.weight, c.bias, stride=c.stride, padding=c.padding, act=self.act, res=res)
+
 
 class DWConv:
   def __init__(self, in_ch:int, out_ch:int, stride:int=1):
@@ -99,6 +109,8 @@ class DWConv:
     self.pw = ConvBNAct(in_ch, out_ch, 1)
 
   def __call__(self, x:Tensor) -> Tensor: return self.pw(self.dw(x))
+  def forward_nhwc(self, x:Tensor, res:Optional[Tensor]=None) -> Tensor:
+    return self.pw.forward_nhwc(self.dw.forward_nhwc(x), res=res)
 
 
 class Bottleneck:
@@ -107,6 +119,7 @@ class Bottleneck:
     self.cv2 = ConvBNAct(ch, ch, 3)
 
   def __call__(self, x:Tensor) -> Tensor: return self.cv2(self.cv1(x))
+  def forward_nhwc(self, x:Tensor) -> Tensor: return self.cv2.forward_nhwc(self.cv1.forward_nhwc(x))
 
 
 class CSPStage:
@@ -125,6 +138,16 @@ class CSPStage:
       steps.append(cur)
     return self.out_proj(Tensor.cat(*steps, dim=1))
 
+  def forward_nhwc(self, x:Tensor) -> Tensor:
+    y = self.in_proj.forward_nhwc(x)
+    s0, s1 = _K.nhwc_split2(y)
+    steps = [s0, s1]
+    cur = s1
+    for block in self.blocks:
+      cur = block.forward_nhwc(cur)
+      steps.append(cur)
+    return self.out_proj.forward_nhwc(_K.nhwc_cat(steps))
+
 
 class PyramidPool:
   def __init__(self, ch:int):
@@ -138,6 +161,14 @@ class PyramidPool:
       p = p.max_pool2d(kernel_size=(5, 5), stride=(1, 1), padding=2)
       scales.append(p)
     return x + self.cv2(Tensor.cat(*scales, dim=1))
+
+  def forward_nhwc(self, x:Tensor) -> Tensor:
+    p = self.cv1.forward_nhwc(x)
+    scales = [p]
+    for _ in range(3):
+      p = _K.nhwc_maxpool(p, 5, 1, 2, 2, 2, 2)
+      scales.append(p)
+    return self.cv2.forward_nhwc(_K.nhwc_cat(scales), res=x)
 
 
 class PartialAttention:
@@ -176,6 +207,22 @@ class PartialAttention:
     active = active + self.mlp[1](self.mlp[0](active))
     return self.out_proj(Tensor.cat(waiting, active, dim=1))
 
+  def forward_nhwc(self, x:Tensor) -> Tensor:
+    y = self.in_proj.forward_nhwc(x)
+    waiting, active = _K.nhwc_split2(y)
+    active = self.pos_embed.forward_nhwc(active, res=active)
+    _, h, w, _ = active.shape
+    k, _, v = self.head_sizes
+    per_head = self.qkv_proj.forward_nhwc(active).reshape(1, h * w, self.HEADS, 2 * k + v).transpose(1, 2)
+    q = per_head[:, :, :, :k].contiguous()
+    ks = per_head[:, :, :, k:2*k].transpose(2, 3).contiguous()
+    vs = per_head[:, :, :, 2*k:2*k+v].contiguous()
+    weights = ((q @ ks) * self.scale).softmax(axis=-1)
+    gathered = (weights @ vs).transpose(1, 2).reshape(1, h, w, self.HEADS * v).contiguous()
+    active = self.attn_proj.forward_nhwc(gathered, res=active)
+    active = self.mlp[1].forward_nhwc(self.mlp[0].forward_nhwc(active), res=active)
+    return self.out_proj.forward_nhwc(_K.nhwc_cat([waiting, active]))
+
 
 class Identity:
   def __call__(self, x:Tensor) -> Tensor: return x
@@ -187,6 +234,9 @@ class FastStem:
     self.c2 = ConvBNAct(mid_ch, out_ch, 3, stride=2, act="relu")
 
   def __call__(self, x:Tensor) -> Tensor: return self.c2(self.c1(x))
+  def forward_nhwc(self, x_nchw:Tensor) -> Tensor:
+    x = _K.nhwc_stem1(x_nchw, self.c1.conv.weight, self.c1.conv.bias, self.c1.act)
+    return self.c2.forward_nhwc(x)
 
 
 class StemBlock:
@@ -217,6 +267,14 @@ class StemBlock:
     y = y.relu() if self.stem3.act == "relu" else (y.silu() if self.stem3.act == "silu" else y)
     return self.stem4(y)
 
+  def forward_nhwc(self, x_nchw:Tensor) -> Tensor:
+    x = _K.nhwc_stem1(x_nchw, self.stem1.conv.weight, self.stem1.conv.bias, self.stem1.act)
+    x2 = _K.nhwc_conv_kxk(x, self.stem2a.conv.weight, self.stem2a.conv.bias, stride=1, padding=(0, 0, 1, 1), act=self.stem2a.act)
+    x2 = _K.nhwc_conv_kxk(x2, self.stem2b.conv.weight, self.stem2b.conv.bias, stride=1, padding=(0, 0, 1, 1), act=self.stem2b.act)
+    x1 = _K.nhwc_maxpool(x, 2, 1, 0, 0, 1, 1, pad_val=0.0)
+    y = _K.nhwc_conv_kxk(_K.nhwc_cat([x1, x2]), self.stem3.conv.weight, self.stem3.conv.bias, stride=2, padding=1, act=self.stem3.act)
+    return self.stem4.forward_nhwc(y)
+
 
 class LightConvBNAct:
   def __init__(self, in_ch:int, out_ch:int, kernel:int):
@@ -224,6 +282,7 @@ class LightConvBNAct:
     self.conv2 = ConvBNAct(out_ch, out_ch, kernel, groups=out_ch, act="relu")
 
   def __call__(self, x:Tensor) -> Tensor: return self.conv2(self.conv1(x))
+  def forward_nhwc(self, x:Tensor) -> Tensor: return self.conv2.forward_nhwc(self.conv1.forward_nhwc(x))
 
 
 class HG_Block:
@@ -245,6 +304,14 @@ class HG_Block:
     y = self.aggregation[1](self.aggregation[0](Tensor.cat(*out, dim=1)))
     return y + x if self.residual else y
 
+  def forward_nhwc(self, x:Tensor) -> Tensor:
+    out = [x]
+    y = x
+    for layer in self.layers:
+      y = layer.forward_nhwc(y)
+      out.append(y)
+    return self.aggregation[1].forward_nhwc(self.aggregation[0].forward_nhwc(_K.nhwc_cat(out)), res=x if self.residual else None)
+
 
 class HG_Stage:
   def __init__(self, in_ch:int, mid_ch:int, out_ch:int, blocks:int, downsample:bool, light:bool, kernel:int, layers:int):
@@ -254,6 +321,11 @@ class HG_Stage:
   def __call__(self, x:Tensor) -> Tensor:
     if self.downsample is not None: x = self.downsample(x)
     for block in self.blocks: x = block(x)
+    return x
+
+  def forward_nhwc(self, x:Tensor) -> Tensor:
+    if self.downsample is not None: x = self.downsample.forward_nhwc(x)
+    for block in self.blocks: x = block.forward_nhwc(x)
     return x
 
 
@@ -272,6 +344,14 @@ class Backbone:
     feats = []
     for i in range(4):
       x = getattr(self, f"stages_{i}")(x)
+      feats.append(x)
+    return feats
+
+  def forward_nhwc(self, x_nchw:Tensor) -> list[Tensor]:
+    x = self.stem.forward_nhwc(x_nchw)
+    feats = []
+    for i in range(4):
+      x = getattr(self, f"stages_{i}").forward_nhwc(x)
       feats.append(x)
     return feats
 
@@ -305,6 +385,15 @@ class Neck:
     o5 = self.pan_p5(Tensor.cat(self.down_p4(o4), p5, dim=1))
     return [n3, o4, self.pan_p5_ctx(o5) if self.pan_p5_ctx is not None else o5]
 
+  def forward_nhwc(self, p3:Tensor, p4:Tensor, p5:Tensor) -> list[Tensor]:
+    p3, p4 = self.lat3.forward_nhwc(p3), self.lat4.forward_nhwc(p4)
+    p5 = self.p5_ctx.forward_nhwc(self.sppf.forward_nhwc(self.lat5.forward_nhwc(p5)))
+    n4 = self.fpn_p4.forward_nhwc(_K.nhwc_cat([_K.nhwc_resize(p5, p4.shape[1], p4.shape[2], "nearest"), p4]))
+    n3 = self.fpn_p3.forward_nhwc(_K.nhwc_cat([_K.nhwc_resize(n4, p3.shape[1], p3.shape[2], "nearest"), p3]))
+    o4 = self.pan_p4.forward_nhwc(_K.nhwc_cat([self.down_p3.forward_nhwc(n3), n4]))
+    o5 = self.pan_p5.forward_nhwc(_K.nhwc_cat([self.down_p4.forward_nhwc(o4), p5]))
+    return [n3, o4, self.pan_p5_ctx.forward_nhwc(o5) if self.pan_p5_ctx is not None else o5]
+
 
 def _flat(outputs:list[Tensor]) -> Tensor:
   return Tensor.cat(*[x.reshape(x.shape[0], x.shape[1], -1) for x in outputs], dim=2).transpose(1, 2)
@@ -334,9 +423,27 @@ class DetectHead:
     scores = [pred(x) for pred, x in zip(self.cls_preds, cls_feats)]
     return (boxes, scores, box_feats) if return_box_feats else (boxes, scores)
 
+  def raw_nhwc(self, feats:list[Tensor], p2:Optional[Tensor], return_box_feats:bool=False):
+    box_feats = []
+    for i, (tower, feat) in enumerate(zip(self.box_towers, feats)):
+      x = tower[0].forward_nhwc(feat)
+      if i == 0 and self.p2_to_box is not None:
+        x = _K.nhwc_conv_kxk(p2, self.p2_to_box.weight, self.p2_to_box.bias, stride=2, padding=0, res=x)
+      box_feats.append(tower[1].forward_nhwc(x))
+    cls_feats = [stem[1].forward_nhwc(stem[0].forward_nhwc(f)) for stem, f in zip(self.cls_stems, feats)]
+    ctx = _K.nhwc_conv1x1(cls_feats[1], self.ctx_s16_to_s8.weight, self.ctx_s16_to_s8.bias)
+    cls_feats[0] = _K.nhwc_resize(ctx, cls_feats[0].shape[1], cls_feats[0].shape[2], "nearest", add=cls_feats[0])
+    boxes = [_K.nhwc_conv1x1(x, tower[2].weight, tower[2].bias) for tower, x in zip(self.box_towers, box_feats)]
+    scores = [_K.nhwc_conv1x1(x, pred.weight, pred.bias) for pred, x in zip(self.cls_preds, cls_feats)]
+    return (boxes, scores, box_feats) if return_box_feats else (boxes, scores)
+
   def __call__(self, feats:list[Tensor], p2:Optional[Tensor]=None):
     boxes, scores = self.raw(feats, p2)
     return decode(boxes, scores, self.strides)
+
+  def forward_nhwc(self, feats:list[Tensor], p2:Optional[Tensor]=None):
+    boxes, scores = self.raw_nhwc(feats, p2)
+    return decode_nhwc(boxes, scores, self.strides)
 
 
 class Prototypes:
@@ -359,6 +466,17 @@ class Prototypes:
     x = x + self.s4_refine1(x)
     x = x + self.s4_refine2(x)
     return self.out_proj(x)
+
+  def forward_nhwc(self, feats:list[Tensor], p2:Tensor) -> Tensor:
+    p3, p4, p5 = feats
+    x = self.p3_lat.forward_nhwc(p3)
+    x = _K.nhwc_resize(self.p4_lat.forward_nhwc(p4), p3.shape[1], p3.shape[2], "linear", add=x)
+    x = _K.nhwc_resize(self.p5_lat.forward_nhwc(p5), p3.shape[1], p3.shape[2], "linear", add=x)
+    x = self.s8_refine.forward_nhwc(x, res=x)
+    x = _K.nhwc_resize(x, p2.shape[1], p2.shape[2], "linear", add=self.p2_lat.forward_nhwc(p2))
+    x = self.s4_refine1.forward_nhwc(x, res=x)
+    x = self.s4_refine2.forward_nhwc(x, res=x)
+    return self.out_proj.forward_nhwc(x, out_nchw_f32=True)
 
 
 class SegmentHead(DetectHead):
@@ -390,6 +508,18 @@ class SegmentHead(DetectHead):
     out_boxes, out_scores = decode(boxes, scores, self.strides)
     return (out_boxes, out_scores, _flat(masks), protos.cast(dtypes.float32), _flat(quality).sigmoid())
 
+  def forward_nhwc(self, feats:list[Tensor], p2:Optional[Tensor]):
+    boxes, scores, box_feats = super().raw_nhwc(feats, p2, return_box_feats=True)
+    x = [stem[1].forward_nhwc(stem[0].forward_nhwc(f)) for stem, f in zip(self.mask_stems, feats)]
+    x = [_K.nhwc_conv1x1(bf, b2m.weight, b2m.bias, res=xi) for xi, b2m, bf in zip(x, self.box_to_mask, box_feats)]
+    mctx = _K.nhwc_conv1x1(x[1], self.mask_ctx_s16_to_s8.weight, self.mask_ctx_s16_to_s8.bias)
+    x[0] = _K.nhwc_resize(mctx, x[0].shape[1], x[0].shape[2], "nearest", add=x[0])
+    masks = [_K.nhwc_conv1x1(xi, pred.weight, pred.bias) for pred, xi in zip(self.mask_preds, x)]
+    quality = [_K.nhwc_conv1x1(xi, pred.weight, pred.bias) for pred, xi in zip(self.mask_iou_preds, x)]
+    protos = self.proto.forward_nhwc(feats, p2)
+    out_boxes, out_scores = decode_nhwc(boxes, scores, self.strides)
+    return (out_boxes, out_scores, _K.nhwc_flat_cat3(masks, do_sigmoid=False), protos, _K.nhwc_flat_cat3(quality, do_sigmoid=True))
+
 
 _CENTER_CACHE: dict[tuple, tuple[Tensor, Tensor]] = {}
 def _centers_strides(sizes:tuple[tuple[int,int], ...], strides:tuple[int, ...], device):
@@ -403,8 +533,8 @@ def _centers_strides(sizes:tuple[tuple[int,int], ...], strides:tuple[int, ...], 
       y = np.repeat(rows, w)
       cs.append(np.stack([x, y], axis=1))
       ss.append(np.full((h * w, 1), st, dtype=np.float32))
-    _CENTER_CACHE[key] = (Tensor(np.concatenate(cs, axis=0), dtype=dtypes.float32, device=device),
-                          Tensor(np.concatenate(ss, axis=0), dtype=dtypes.float32, device=device))
+    _CENTER_CACHE[key] = (Tensor(np.concatenate(cs, axis=0), dtype=dtypes.float32, device=device).realize(),
+                          Tensor(np.concatenate(ss, axis=0), dtype=dtypes.float32, device=device).realize())
   return _CENTER_CACHE[key]
 
 
@@ -415,6 +545,16 @@ def decode(boxes:list[Tensor], scores:list[Tensor], strides:tuple[int, ...]):
   bottom_right = (centers + d[..., 2:]) * stride
   out_boxes = Tensor.cat(top_left, bottom_right, dim=-1)
   out_scores = _flat(scores).sigmoid()
+  return out_boxes, out_scores
+
+
+def decode_nhwc(boxes:list[Tensor], scores:list[Tensor], strides:tuple[int, ...]):
+  centers, stride = _centers_strides(tuple((b.shape[1], b.shape[2]) for b in boxes), strides, boxes[0].device)
+  d = _K.nhwc_flat_cat3(boxes, do_sigmoid=False)
+  top_left = (centers - d[..., :2]) * stride
+  bottom_right = (centers + d[..., 2:]) * stride
+  out_boxes = Tensor.cat(top_left, bottom_right, dim=-1)
+  out_scores = _K.nhwc_flat_cat3(scores, do_sigmoid=True)
   return out_boxes, out_scores
 
 
@@ -433,6 +573,9 @@ class LibreYOLO26:
     self.head = SegmentHead(scale, num_classes, p2_ch) if task == "segment" else DetectHead(scale, num_classes, p2_ch if scale.p2 else 0)
 
   def __call__(self, x:Tensor):
+    if x.shape[0] == 1 and os.environ.get("LIBREYOLO_NHWC", "1") != "0" and _K.nhwc_fp16_supported(x):
+      p2, *feats = self.backbone.net.forward_nhwc(x)
+      return self.head.forward_nhwc(self.neck.forward_nhwc(*feats), p2 if (self.scale.p2 or self.task == "segment") else None)
     p2, *feats = self.backbone.net(x)
     return self.head(self.neck(*feats), p2 if (self.scale.p2 or self.task == "segment") else None)
 
